@@ -1,8 +1,7 @@
-"""Environment detection, project-root discovery, and optional Google Drive mounting."""
+"""Environment detection and project-root discovery for Colab and local runs."""
 
 from __future__ import annotations
 
-import importlib
 import sys
 from pathlib import Path
 
@@ -30,22 +29,3 @@ def ensure_project_on_sys_path(project_root: Path | None = None) -> Path:
     if root_str not in sys.path:
         sys.path.insert(0, root_str)
     return root
-
-
-def is_drive_mounted(mount_point: str | Path = "/content/drive") -> bool:
-    """Return True when Google Drive ``MyDrive`` is already mounted at ``mount_point``."""
-    return (Path(mount_point) / "MyDrive").exists()
-
-
-def mount_google_drive(
-    mount_point: str | Path = "/content/drive",
-    force_remount: bool = False,
-) -> bool:
-    """Mount Google Drive in Colab when explicitly requested; return mount success."""
-    if not is_colab():
-        return False
-    if is_drive_mounted(mount_point) and not force_remount:
-        return True
-    drive_mod = importlib.import_module("google.colab.drive")
-    drive_mod.mount(str(mount_point), force_remount=force_remount)
-    return is_drive_mounted(mount_point)

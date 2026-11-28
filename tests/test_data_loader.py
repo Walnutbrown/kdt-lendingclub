@@ -1,4 +1,4 @@
-"""Unit tests for Colab/local environment resolution and dataset fallback logic."""
+"""Unit tests for simplified no-mount dataset loading and ID-verified caching."""
 
 from __future__ import annotations
 
@@ -8,7 +8,17 @@ import pandas as pd
 import pytest
 
 from src.colab_env import ensure_project_on_sys_path, find_project_root
-from src.data_loader import DataSourceConfig, extract_gdrive_file_id, load_dataset
+from src.data_loader import (
+    SHARED_DATASET_FILES,
+    DataSourceConfig,
+    ensure_shared_datasets,
+    extract_gdrive_file_id,
+    get_cache_meta_path,
+    get_shared_dataset_config,
+    is_cache_valid,
+    load_dataset,
+    write_cache_meta,
+)
 
 
 def _make_sample_df() -> pd.DataFrame:
@@ -42,7 +52,7 @@ def test_env_var_takes_precedence_and_fails_loudly_if_missing(
     _make_sample_df().to_csv(env_csv, index=False)
     monkeypatch.setenv("LENDINGCLUB_DATA_PATH", str(env_csv))
 
-    cfg = DataSourceConfig(filename="missing.csv", allow_sample_fallback=True)
+    cfg = DataSourceConfig(filename="missing.csv", allow_sample_fallback=False)
     result = load_dataset(cfg, project_root=tmp_path)
     assert result.source_kind == "env_var"
     assert result.resolved_path == env_csv
@@ -53,7 +63,9 @@ def test_env_var_takes_precedence_and_fails_loudly_if_missing(
         load_dataset(cfg, project_root=tmp_path)
 
 
-def test_local_raw_cache_precedence_and_parquet_projection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_verified_local_cache_reused_without_redownload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.delenv("LENDINGCLUB_DATA_PATH", raising=False)
     (tmp_path / "src").mkdir()
     (tmp_path / "requirements.txt").write_text("pandas\n")
@@ -62,92 +74,113 @@ def test_local_raw_cache_precedence_and_parquet_projection(tmp_path: Path, monke
     pq_path = raw_dir / "accepted.parquet"
     _make_sample_df().to_parquet(pq_path, index=False)
 
-    cfg = DataSourceConfig(filename="accepted.parquet", gdrive_file_id_or_url="1AbCdEfGhIjKlMnOpQrStUvWxYz012345")
-    result = load_dataset(cfg, usecols=["id", "int_rate"], project_root=tmp_path)
-    assert result.source_kind == "local_raw"
-    assert list(result.df.columns) == ["id", "int_rate"]
-
-
-def test_non_owner_skips_drive_mount_and_falls_back_to_gdown(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.delenv("LENDINGCLUB_DATA_PATH", raising=False)
-    (tmp_path / "src").mkdir()
-    (tmp_path / "requirements.txt").write_text("pandas\n")
-
-    mount_called = False
-    download_calls: list[tuple[str, Path]] = []
-
-    def fake_mount() -> bool:
-        nonlocal mount_called
-        mount_called = True
-        return True
-
-    def fake_download(file_id: str, dest: Path) -> Path:
-        download_calls.append((file_id, dest))
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        _make_sample_df().to_parquet(dest, index=False)
-        return dest
-
-    sample_id = "1AbCdEfGhIjKlMnOpQrStUvWxYz012345"
-    cfg = DataSourceConfig(
-        filename="accepted.parquet",
-        drive_path="/content/drive/MyDrive/kdt-lendingclub/accepted.parquet",
-        gdrive_file_id_or_url=f"https://drive.google.com/file/d/{sample_id}/view?usp=sharing",
-        use_my_drive=False,
-    )
-    result = load_dataset(
-        cfg,
-        project_root=tmp_path,
-        downloader=fake_download,
-        drive_mounter=fake_mount,
-        colab_checker=lambda: True,
-        mounted_checker=lambda: False,
-    )
-    assert mount_called is False
-    assert download_calls == [(sample_id, tmp_path / "data" / "raw" / "accepted.parquet")]
-    assert result.source_kind == "gdrive_public_gdown"
-    assert result.df.shape == (2, 3)
-
-
-def test_owner_already_mounted_or_opted_in_uses_drive_without_gdown(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.delenv("LENDINGCLUB_DATA_PATH", raising=False)
-    (tmp_path / "src").mkdir()
-    (tmp_path / "requirements.txt").write_text("pandas\n")
-    drive_file = tmp_path / "MyDrive" / "accepted.csv"
-    drive_file.parent.mkdir(parents=True)
-    _make_sample_df().to_csv(drive_file, index=False)
+    file_id = "1AbCdEfGhIjKlMnOpQrStUvWxYz012345"
+    write_cache_meta(pq_path, gdrive_file_id=file_id)
+    assert is_cache_valid(pq_path, file_id) is True
 
     download_called = False
 
-    def fail_if_downloaded(file_id: str, dest: Path) -> Path:
+    def fail_if_downloaded(fid: str, dest: Path) -> Path:
         nonlocal download_called
         download_called = True
         return dest
 
-    cfg = DataSourceConfig(
-        filename="accepted.csv",
-        drive_path=drive_file,
-        gdrive_file_id_or_url="1AbCdEfGhIjKlMnOpQrStUvWxYz012345",
-        use_my_drive=True,
-    )
+    cfg = DataSourceConfig(filename="accepted.parquet", gdrive_file_id_or_url=file_id)
     result = load_dataset(
         cfg,
+        usecols=["id", "int_rate"],
         project_root=tmp_path,
         downloader=fail_if_downloaded,
-        drive_mounter=lambda: True,
-        colab_checker=lambda: True,
-        mounted_checker=lambda: True,
     )
     assert download_called is False
-    assert result.source_kind == "google_drive_mount"
-    assert result.resolved_path == drive_file
+    assert result.source_kind == "local_cache_verified"
+    assert list(result.df.columns) == ["id", "int_rate"]
+
+
+def test_stale_or_unverified_cache_triggers_redownload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("LENDINGCLUB_DATA_PATH", raising=False)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "requirements.txt").write_text("pandas\n")
+    raw_dir = tmp_path / "data" / "raw"
+    raw_dir.mkdir(parents=True)
+    csv_path = raw_dir / "lending_club_2020_train.csv"
+    pd.DataFrame({"id": ["OLD-1"], "loan_amnt": [5000]}).to_csv(csv_path, index=False)
+    write_cache_meta(csv_path, gdrive_file_id="1OldStaleFileId00000000000000000")
+
+    download_calls: list[tuple[str, Path]] = []
+
+    def fake_download(fid: str, dest: Path) -> Path:
+        download_calls.append((fid, dest))
+        _make_sample_df().to_csv(dest, index=False)
+        return dest
+
+    new_id = "1NewFreshFileId11111111111111111"
+    cfg = DataSourceConfig(
+        filename="lending_club_2020_train.csv",
+        gdrive_file_id_or_url=f"https://drive.google.com/file/d/{new_id}/view?usp=sharing",
+    )
+    result = load_dataset(cfg, project_root=tmp_path, downloader=fake_download)
+
+    assert download_calls == [(new_id, csv_path)]
+    assert result.source_kind == "gdrive_public_gdown"
+    assert "stale/unverified" in result.notes.lower()
+    assert list(result.df["id"]) == ["T-1", "T-2"]
+    assert is_cache_valid(csv_path, new_id) is True
+    assert get_cache_meta_path(csv_path).is_file()
+
+
+def test_html_download_is_rejected_and_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("LENDINGCLUB_DATA_PATH", raising=False)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "requirements.txt").write_text("pandas\n")
+
+    def fake_html_download(fid: str, dest: Path) -> Path:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text("<!DOCTYPE html><html><body>Quota exceeded</body></html>", encoding="utf-8")
+        return dest
+
+    cfg = DataSourceConfig(
+        filename="us_treasury_3y_5y_monthly.csv",
+        gdrive_file_id_or_url="19BwGVDSGkIwFbP3IbsKQpgIJhivRHNGe",
+    )
+    with pytest.raises(RuntimeError, match="HTML"):
+        load_dataset(cfg, project_root=tmp_path, downloader=fake_html_download)
+    assert not (tmp_path / "data" / "raw" / "us_treasury_3y_5y_monthly.csv").exists()
+
+
+def test_ensure_shared_datasets_downloads_and_caches_registry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("LENDINGCLUB_DATA_PATH", raising=False)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "requirements.txt").write_text("pandas\n")
+
+    calls: list[str] = []
+
+    def fake_download(fid: str, dest: Path) -> Path:
+        calls.append(fid)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        _make_sample_df().to_csv(dest, index=False)
+        return dest
+
+    first = ensure_shared_datasets(project_root=tmp_path, downloader=fake_download)
+    assert len(calls) == len(SHARED_DATASET_FILES)
+    assert all(kind == "gdrive_public_gdown" for _, kind, _ in first.values())
+
+    second = ensure_shared_datasets(project_root=tmp_path, downloader=fake_download)
+    assert len(calls) == len(SHARED_DATASET_FILES)
+    assert all(kind == "local_cache_verified" for _, kind, _ in second.values())
+
+    with pytest.raises(KeyError):
+        get_shared_dataset_config("unknown_file.csv")
 
 
 def test_sample_fallback_requires_explicit_opt_in(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("LENDINGCLUB_DATA_PATH", raising=False)
     repo_root = find_project_root(Path(__file__).resolve())
