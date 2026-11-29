@@ -426,11 +426,17 @@ def fold_masks(issue_ym: pd.Series, fold: dict[str, str]) -> tuple[np.ndarray, n
     return train, val
 
 
-def _frame_for_pipeline(df: pd.DataFrame, model_type: str, X: pd.DataFrame | None = None) -> pd.DataFrame:
-    """Return ``sub_grade`` benchmark input for ``lc_subgrade``, else the Pure-Borrower feature frame."""
+def _frame_for_pipeline(
+    df: pd.DataFrame,
+    model_type: str,
+    X: pd.DataFrame | None = None,
+    *,
+    include_lc_pricing: bool | None = None,
+) -> pd.DataFrame:
+    """Return ``sub_grade`` benchmark input for ``lc_subgrade``, else the model feature frame."""
     if model_type == "lc_subgrade":
         return df[["sub_grade"]].copy()
-    return build_model_frame(df) if X is None else X
+    return build_model_frame(df, include_lc_pricing=include_lc_pricing) if X is None else X
 
 
 def run_cv(
@@ -440,9 +446,10 @@ def run_cv(
     *,
     X: pd.DataFrame | None = None,
     folds: Sequence[dict[str, str]] = PLAN_A_EXPANDING_CV_FOLDS,
+    include_lc_pricing: bool | None = None,
 ) -> FoldRunResult:
     """Fit preprocessing+model on each fold's Train only; predict fold Validation (OOF) and fold Train."""
-    X_in = _frame_for_pipeline(dev_df, model_type, X)
+    X_in = _frame_for_pipeline(dev_df, model_type, X, include_lc_pricing=include_lc_pricing)
     y = dev_df["target_default"].to_numpy()
     oof_parts, train_pd, rows = [], {}, []
     for fold in folds:
@@ -535,15 +542,33 @@ class FinalPolicy:
     pd_cutoff: float
     train_period: tuple[str, str]
     n_train: int
+    include_lc_pricing_features: bool = INCLUDE_LC_PRICING_FEATURES
 
 
-def fit_final_policy(dev_df: pd.DataFrame, model_type: str, params: dict, q: float) -> FinalPolicy:
+def fit_final_policy(
+    dev_df: pd.DataFrame,
+    model_type: str,
+    params: dict,
+    q: float,
+    *,
+    include_lc_pricing: bool | None = None,
+) -> FinalPolicy:
     """Refit on all development loans; PD cutoff = q-quantile of the refit model's development PD."""
-    X_in = _frame_for_pipeline(dev_df, model_type)
+    use_pricing = bool(INCLUDE_LC_PRICING_FEATURES if include_lc_pricing is None else include_lc_pricing)
+    X_in = _frame_for_pipeline(dev_df, model_type, include_lc_pricing=use_pricing)
     pipe = build_pipeline(model_type, params).fit(X_in, dev_df["target_default"].to_numpy())
     cutoff, _ = approve_by_train_quantile(np.array([]), pipe.predict_proba(X_in)[:, 1], q)
     ym = dev_df["issue_ym"].astype(str)
-    return FinalPolicy(pipe, model_type, dict(params), float(q), cutoff, (ym.min(), ym.max()), len(dev_df))
+    return FinalPolicy(
+        pipe,
+        model_type,
+        dict(params),
+        float(q),
+        cutoff,
+        (ym.min(), ym.max()),
+        len(dev_df),
+        include_lc_pricing_features=use_pricing,
+    )
 
 
 def get_pipeline_vif_dropped(pipeline: Pipeline) -> list[tuple[str, float]]:
@@ -567,6 +592,7 @@ def save_final_policy(policy: FinalPolicy, out_dir: Path) -> tuple[Path, Path]:
             "pipeline": policy.pipeline,
             "approval_rate_q": policy.approval_rate_q,
             "pd_cutoff": policy.pd_cutoff,
+            "include_lc_pricing_features": policy.include_lc_pricing_features,
         },
         model_path,
     )
@@ -575,7 +601,7 @@ def save_final_policy(policy: FinalPolicy, out_dir: Path) -> tuple[Path, Path]:
         "model_type": policy.model_type,
         "params": policy.params,
         "seed": SEED,
-        "include_lc_pricing_features": INCLUDE_LC_PRICING_FEATURES,
+        "include_lc_pricing_features": policy.include_lc_pricing_features,
         "approval_rate_q": policy.approval_rate_q,
         "pd_cutoff": policy.pd_cutoff,
         "train_period": list(policy.train_period),
@@ -598,11 +624,20 @@ class FrozenPolicyResult:
 
 
 def evaluate_frozen_policy(
-    pipeline: Pipeline, pd_cutoff: float, df: pd.DataFrame, *, n_bootstrap: int = 1000
+    pipeline: Pipeline,
+    pd_cutoff: float,
+    df: pd.DataFrame,
+    *,
+    n_bootstrap: int = 1000,
+    include_lc_pricing: bool | None = None,
 ) -> FrozenPolicyResult:
     """Apply a frozen (pipeline, PD cutoff) once to an evaluation period (Test / OOT-36m)."""
     is_subgrade_bench = isinstance(pipeline.named_steps.get("clf"), SubGradeRateClassifier)
-    X_eval = df[["sub_grade"]].copy() if is_subgrade_bench else build_model_frame(df)
+    X_eval = (
+        df[["sub_grade"]].copy()
+        if is_subgrade_bench
+        else build_model_frame(df, include_lc_pricing=include_lc_pricing)
+    )
     pd_eval = pipeline.predict_proba(X_eval)[:, 1]
     approved = pd_eval <= pd_cutoff
     ret = compute_loan_mirr(df)

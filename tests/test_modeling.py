@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import json
+
+import joblib
 import numpy as np
 import pandas as pd
 import pytest
 
 from src.data_audit import LC_PRICING_COLS
 from src.modeling import (
+    INCLUDE_LC_PRICING_FEATURES,
     ClipLogTransform,
     DropCorrelatedColumns,
     DropHighVIFColumns,
@@ -281,3 +285,51 @@ def test_drop_correlated_uses_fit_data_and_keeps_first_of_pair() -> None:
     assert list(step.transform(X_fit).columns) == ["a", "b", "cat"]
     X_new = X_fit.assign(a_dup=rng.normal(size=500))
     assert list(step.transform(X_new).columns) == ["a", "b", "cat"]
+
+
+def test_lc_pricing_augmented_end_to_end_cv_refit_save_and_evaluate(tmp_path) -> None:
+    assert INCLUDE_LC_PRICING_FEATURES is False
+
+    rng = np.random.default_rng(11)
+    df = _synthetic_dev(seed=11)
+    df["installment"] = rng.uniform(120.0, 900.0, len(df))
+    eval_df = _synthetic_dev(seed=22)
+    eval_df["installment"] = rng.uniform(120.0, 900.0, len(eval_df))
+
+    X_pricing = build_model_frame(df, include_lc_pricing=True)
+    assert {"sub_grade", "int_rate", "installment"} <= set(X_pricing.columns)
+    assert "grade" not in X_pricing.columns
+
+    for model_type, params in [
+        ("logistic", LR_PARAMS),
+        ("xgboost", {"n_estimators": 10, "max_depth": 3, "learning_rate": 0.1}),
+    ]:
+        cv_res = run_cv(df, model_type, params, folds=FOLDS, include_lc_pricing=True)
+        assert not cv_res.oof.index.duplicated().any()
+        assert cv_res.fold_metrics["auc"].between(0, 1).all()
+
+        policy = fit_final_policy(df, model_type, params, q=0.5, include_lc_pricing=True)
+        assert policy.include_lc_pricing_features is True
+        kept_cols = set(policy.pipeline.named_steps["drop_sparse"].keep_columns_)
+        assert {"sub_grade", "int_rate", "installment"} <= kept_cols
+        assert "grade" not in kept_cols
+
+        out_dir = tmp_path / "lc_pricing" / model_type
+        model_path, meta_path = save_final_policy(policy, out_dir)
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        saved_bundle = joblib.load(model_path)
+        assert meta["include_lc_pricing_features"] is True
+        assert saved_bundle["include_lc_pricing_features"] is True
+
+        frozen = evaluate_frozen_policy(
+            saved_bundle["pipeline"],
+            saved_bundle["pd_cutoff"],
+            eval_df,
+            n_bootstrap=20,
+            include_lc_pricing=True,
+        )
+        assert 0.0 <= frozen.metrics.approval_rate <= 1.0
+        assert (frozen.loans["approved"] == (frozen.loans["pd"] <= policy.pd_cutoff)).all()
+
+    assert INCLUDE_LC_PRICING_FEATURES is False
+

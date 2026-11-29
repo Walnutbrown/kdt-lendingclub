@@ -50,7 +50,7 @@ def test_clear_src_module_cache_reloads_updated_symbol(tmp_path, monkeypatch):
 
 def test_notebooks_purge_src_cache_before_src_imports():
     nb_paths = sorted((REPO_ROOT / "notebooks").glob("*.ipynb"))
-    assert len(nb_paths) == 4
+    assert len(nb_paths) == 5
 
     for nb_path in nb_paths:
         nb = json.loads(nb_path.read_text(encoding="utf-8"))
@@ -118,7 +118,7 @@ def test_notebooks_purge_src_cache_before_src_imports():
 
 def test_notebooks_src_imports_exist():
     nb_paths = sorted((REPO_ROOT / "notebooks").glob("*.ipynb"))
-    assert len(nb_paths) == 4
+    assert len(nb_paths) == 5
 
     for nb_path in nb_paths:
         nb = json.loads(nb_path.read_text(encoding="utf-8"))
@@ -213,3 +213,92 @@ def test_nb01_contract_guards_match_stage2():
         if isinstance(k, ast.Constant) and k.value == "status" and isinstance(v, ast.Constant)
     ]
     assert status_values and any("제외" in str(s) for s in status_values)
+
+
+def test_nb03b_uses_lc_pricing_and_isolated_model_dir():
+    nb_path = REPO_ROOT / "notebooks" / "03b_modeling_with_lc_pricing.ipynb"
+    assert nb_path.is_file(), f"Missing {nb_path}"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+
+    code_sources: list[str] = []
+    for idx, cell in enumerate(nb["cells"]):
+        if cell["cell_type"] != "code":
+            continue
+        assert cell.get("outputs", []) == [], f"03b cell {idx} must have empty outputs"
+        assert cell.get("execution_count") is None, f"03b cell {idx} must have execution_count=None"
+        src = "".join(cell["source"])
+        ast.parse(src, filename=f"{nb_path.name}#cell{idx}")
+        code_sources.append(src)
+
+    # Cell 1 purges src cache before any src.* import
+    cell1_src = "".join(nb["cells"][1]["source"])
+    cell1_tree = ast.parse(cell1_src, filename="03b#cell1")
+    del_lines = [
+        node.lineno
+        for node in ast.walk(cell1_tree)
+        if isinstance(node, ast.Delete)
+        and any(
+            isinstance(t, ast.Subscript)
+            and isinstance(t.value, ast.Attribute)
+            and isinstance(t.value.value, ast.Name)
+            and t.value.value.id == "sys"
+            and t.value.attr == "modules"
+            for t in node.targets
+        )
+    ]
+    src_import_lines = [
+        node.lineno
+        for node in ast.walk(cell1_tree)
+        if (
+            isinstance(node, ast.ImportFrom)
+            and node.module is not None
+            and (node.module == "src" or node.module.startswith("src."))
+        )
+        or (
+            isinstance(node, ast.Import)
+            and any(a.name == "src" or a.name.startswith("src.") for a in node.names)
+        )
+    ]
+    assert del_lines and src_import_lines and min(del_lines) < min(src_import_lines)
+
+    full_code = "\n".join(code_sources)
+    full_tree = ast.parse(full_code, filename="03b#all")
+
+    # Sets INCLUDE_LC_PRICING = True
+    has_pricing_flag = any(
+        isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "INCLUDE_LC_PRICING" for t in node.targets)
+        and isinstance(node.value, ast.Constant)
+        and node.value.value is True
+        for node in ast.walk(full_tree)
+    )
+    assert has_pricing_flag, "03b must set INCLUDE_LC_PRICING = True"
+
+    # Passes include_lc_pricing=INCLUDE_LC_PRICING to build_model_frame, run_cv, fit_final_policy, evaluate_frozen_policy
+    calls_with_kw: dict[str, bool] = {
+        fn: False for fn in ("build_model_frame", "run_cv", "fit_final_policy", "evaluate_frozen_policy")
+    }
+    for node in ast.walk(full_tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in calls_with_kw:
+            for kw in node.keywords:
+                if (
+                    kw.arg == "include_lc_pricing"
+                    and isinstance(kw.value, ast.Name)
+                    and kw.value.id == "INCLUDE_LC_PRICING"
+                ):
+                    calls_with_kw[node.func.id] = True
+    assert all(calls_with_kw.values()), f"Missing include_lc_pricing=INCLUDE_LC_PRICING in calls: {calls_with_kw}"
+
+    # Saves under "lc_pricing" subdir
+    save_calls = [
+        node
+        for node in ast.walk(full_tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "save_final_policy"
+    ]
+    assert save_calls, "03b missing save_final_policy call"
+    assert any(
+        isinstance(c, ast.Constant) and c.value == "lc_pricing"
+        for call in save_calls
+        for c in ast.walk(call)
+    ), "03b save_final_policy must save under 'lc_pricing' subdirectory"
+
