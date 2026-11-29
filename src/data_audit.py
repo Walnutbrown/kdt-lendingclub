@@ -78,7 +78,7 @@ ORIGINATION_STAGE1_DROP_CANDIDATES: dict[str, str] = {
 }
 
 # (2) Origination-time variables structurally unintroduced (>95% missing) or constant (nunique<=1)
-# across the Plan A Train period (verified with assert in 01 notebook; 30 columns: 14 post-2015-12
+# across Fold 1 Train (and Plan A Train; verified with assert in 01 notebook; 30 columns: 14 post-2015-12
 # bureau fields + 16 post-2015-10 joint/co-applicant fields). Dropped in Stage-2 Parquet creation.
 ORIGINATION_UNINTRODUCED_COLS: dict[str, str] = {
     "open_acc_6m": "2015-12 도입 신용국 변수 (Plan A 학습 구간 100% 결측으로 제거)",

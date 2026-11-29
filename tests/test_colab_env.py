@@ -138,3 +138,78 @@ def test_notebooks_src_imports_exist():
                         assert hasattr(mod, alias.name), (
                             f"{nb_path.name} cell {cell_idx}: {node.module}.{alias.name} does not exist"
                         )
+
+
+def test_nb01_contract_guards_match_stage2():
+    nb_path = REPO_ROOT / "notebooks" / "01_eda_and_data_audit.ipynb"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+
+    required_contract_names = {
+        "ORIGINATION_UNINTRODUCED_COLS",
+        "ORIGINATION_STAGE1_DROP_CANDIDATES",
+        "ORIGINATION_STATELESS_MERGE_COLS",
+        "LC_PRICING_COLS",
+    }
+
+    # Cell 1: imports all Stage-2 contract constants from src.data_audit
+    cell1_src = "".join(nb["cells"][1]["source"])
+    cell1_tree = ast.parse(cell1_src, filename="01#cell1")
+    imported_from_audit = {
+        alias.name
+        for node in ast.walk(cell1_tree)
+        if isinstance(node, ast.ImportFrom) and node.module == "src.data_audit"
+        for alias in node.names
+    }
+    assert required_contract_names.issubset(imported_from_audit)
+
+    # Cell 13: asserts every contract constant count in schema_df
+    cell13_src = "".join(nb["cells"][13]["source"])
+    cell13_tree = ast.parse(cell13_src, filename="01#cell13")
+    asserted_names_13 = {
+        node.id
+        for stmt in ast.walk(cell13_tree)
+        if isinstance(stmt, ast.Assert)
+        for node in ast.walk(stmt)
+        if isinstance(node, ast.Name)
+    }
+    assert required_contract_names.issubset(asserted_names_13)
+
+    # Cell 17: inspects all allowed_cols (numeric + non-numeric) against ORIGINATION_UNINTRODUCED_COLS
+    cell17_src = "".join(nb["cells"][17]["source"])
+    cell17_tree = ast.parse(cell17_src, filename="01#cell17")
+    assert_names_17 = {
+        node.id
+        for stmt in ast.walk(cell17_tree)
+        if isinstance(stmt, ast.Assert)
+        for node in ast.walk(stmt)
+        if isinstance(node, ast.Name)
+    }
+    all_names_17 = {node.id for node in ast.walk(cell17_tree) if isinstance(node, ast.Name)}
+    assert "allowed_cols" in all_names_17
+    assert "ORIGINATION_UNINTRODUCED_COLS" in assert_names_17
+
+    # No stale "비예측 4개" wording anywhere in notebook 01
+    for idx, cell in enumerate(nb["cells"]):
+        cell_text = "".join(cell["source"])
+        assert "비예측 4개" not in cell_text, f"Stale '비예측 4개' found in 01 cell {idx}"
+
+    # Cell 22: installment_to_monthly_inc is explicitly marked as excluded ('제외')
+    cell22_src = "".join(nb["cells"][22]["source"])
+    cell22_tree = ast.parse(cell22_src, filename="01#cell22")
+    installment_dicts = [
+        node
+        for node in ast.walk(cell22_tree)
+        if isinstance(node, ast.Dict)
+        and any(
+            isinstance(v, ast.Constant) and v.value == "installment_to_monthly_inc"
+            for v in node.values
+        )
+    ]
+    assert installment_dicts, "Cell 22 missing installment_to_monthly_inc entry"
+    status_values = [
+        v.value
+        for d in installment_dicts
+        for k, v in zip(d.keys, d.values)
+        if isinstance(k, ast.Constant) and k.value == "status" and isinstance(v, ast.Constant)
+    ]
+    assert status_values and any("제외" in str(s) for s in status_values)
