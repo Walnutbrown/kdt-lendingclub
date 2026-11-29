@@ -175,16 +175,17 @@ def _grid(fixed: dict, **axes: Sequence) -> list[dict]:
 
 CANDIDATE_GRID: dict[str, list[dict]] = {
     # Ridge only: saga (L1 / elastic-net) did not converge in 2000 iterations and gave no logloss gain.
-    "logistic": _grid({"max_iter": LOGISTIC_MAX_ITER}, C=[0.001, 0.01, 0.1, 1.0], l1_ratio=[0.0]),
-    # v1 grid optimum was max_depth=5 / n_estimators=600 (upper edges); min_child_weight 1 vs 10 differed by <0.0002.
+    "logistic": _grid({"max_iter": LOGISTIC_MAX_ITER}, C=[0.01, 0.1, 1.0], l1_ratio=[0.0]),
+    # Window shifted one step past the v1 corner (max_depth=5, n_estimators=600); v1 showed depth 3 / 300 trees worse.
+    # min_child_weight 1 vs 10 differed by <0.0002 in v1, so it is fixed at 10.
     "xgboost": _grid(
         {"learning_rate": 0.05, "subsample": 0.8, "colsample_bytree": 0.8, "min_child_weight": 10},
-        max_depth=[3, 5, 7], n_estimators=[300, 600, 1000],
+        max_depth=[5, 6], n_estimators=[600, 900],
     ),
-    # v1 grid optimum was max_depth=16 / min_samples_leaf=50 (corner); grid moved toward deeper trees, smaller leaves.
+    # Window shifted one step past the v1 corner (max_depth=16, min_samples_leaf=50); v1 showed depth 8 / leaf 200 worse.
     "random_forest": _grid(
         {"n_estimators": 300, "max_features": "sqrt", "max_samples": 0.5},
-        max_depth=[16, None], min_samples_leaf=[10, 25, 50],
+        max_depth=[16, 24], min_samples_leaf=[25, 50],
     ),
     "lc_subgrade": [{}],
 }
