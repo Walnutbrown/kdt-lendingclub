@@ -2,8 +2,22 @@
 
 from __future__ import annotations
 
+import importlib
 import sys
 from pathlib import Path
+
+
+def clear_src_module_cache(package_prefix: str = "src") -> list[str]:
+    """Remove cached package modules from sys.modules and invalidate import caches."""
+    prefix = f"{package_prefix}."
+    removed = sorted(
+        name for name in list(sys.modules)
+        if name == package_prefix or name.startswith(prefix)
+    )
+    for name in removed:
+        del sys.modules[name]
+    importlib.invalidate_caches()
+    return removed
 
 
 def is_colab() -> bool:
