@@ -381,16 +381,16 @@ def _grid(fixed: dict, **axes: Sequence) -> list[dict]:
 
 
 CANDIDATE_GRID: dict[str, list[dict]] = {
-    "logistic": _grid({"max_iter": LOGISTIC_MAX_ITER}, C=[0.01, 0.1, 1.0], l1_ratio=[0.0]),
+    "logistic": _grid({"max_iter": LOGISTIC_MAX_ITER}, C=[0.001, 0.01, 0.1, 1.0], l1_ratio=[0.0]),
     "xgboost": _grid(
         {"learning_rate": 0.05, "subsample": 0.8, "colsample_bytree": 0.8, "min_child_weight": 10},
-        max_depth=[5, 6],
-        n_estimators=[600, 900],
+        max_depth=[3, 4, 5, 6],
+        n_estimators=[300, 450, 600, 800],
     ),
     "random_forest": _grid(
         {"n_estimators": 300, "max_features": "sqrt", "max_samples": 0.5},
-        max_depth=[16, 24],
-        min_samples_leaf=[25, 50],
+        max_depth=[16, 24, None],
+        min_samples_leaf=[10, 25, 50],
     ),
     "lc_subgrade": [{}],
 }

@@ -11,6 +11,7 @@ import pytest
 
 from src.data_audit import LC_PRICING_COLS
 from src.modeling import (
+    CANDIDATE_GRID,
     INCLUDE_LC_PRICING_FEATURES,
     ClipLogTransform,
     DropCorrelatedColumns,
@@ -272,6 +273,40 @@ def test_grid_edge_params_flags_boundary_values() -> None:
     assert grid_edge_params("x", {"a": 3, "b": 16, "fixed": 1}, grid) == ["a"]
     assert grid_edge_params("x", {"a": 1, "b": None, "fixed": 1}, grid) == ["a", "b"]
     assert grid_edge_params("x", {"a": 2, "b": 8, "fixed": 1}, grid) == ["b"]
+
+
+def test_candidate_grid_has_interior_bracket_axes() -> None:
+    assert len(CANDIDATE_GRID["logistic"]) == 4
+    assert len(CANDIDATE_GRID["xgboost"]) == 16
+    assert len(CANDIDATE_GRID["random_forest"]) == 9
+    assert grid_edge_params("logistic", {"max_iter": 2000, "C": 0.01, "l1_ratio": 0.0}) == []
+    assert (
+        grid_edge_params(
+            "xgboost",
+            {
+                "learning_rate": 0.05,
+                "subsample": 0.8,
+                "colsample_bytree": 0.8,
+                "min_child_weight": 10,
+                "max_depth": 5,
+                "n_estimators": 600,
+            },
+        )
+        == []
+    )
+    assert (
+        grid_edge_params(
+            "random_forest",
+            {
+                "n_estimators": 300,
+                "max_features": "sqrt",
+                "max_samples": 0.5,
+                "max_depth": 24,
+                "min_samples_leaf": 25,
+            },
+        )
+        == []
+    )
 
 
 def test_drop_correlated_uses_fit_data_and_keeps_first_of_pair() -> None:
