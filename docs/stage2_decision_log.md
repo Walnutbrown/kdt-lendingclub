@@ -17,9 +17,11 @@
 - **단일 스트리밍 패스(`chunksize=250_000`) + 2종 `.parquet` 분리 생성**:
   - 주 실험용 `data/processed/lendingclub_plan_a.parquet` (`2012-09 ~ 2015-04`, 36m+60m 종결 대출 **514,665행 × 118열**, 디스크 **57.41 MB**; P2-1 `Default` 포함 전 514,649행)
   - 보조 장기 OOT 스트레스 테스트용 `data/processed/lendingclub_oot_36m.parquet` (`2015-05 ~ 2017-03`, 36m 종결 대출 **598,380행 × 118열**, 디스크 **72.58 MB**; P2-1 전 598,227행)
-- **도메인상 명백한 27개만 제거 + 허용 입력(100개) / 평가 전용(18개) 코드 수준 분리**:
-  - 사후 누수 23개(`POST_ORIGINATION_LEAKAGE_DROP_COLS`)와 비예측/자유텍스트 4개(`url`, `policy_code`, `emp_title`, `title`)만 제거하고, 나머지 심사 시점 변수 100개는 그대로 보존한다.
-  - 평가 전용 변수 18개(기존 14개 + 파생 4개: `issue_ym`, `target_default`, `split_plan_a`, `rf_rate`)는 `get_feature_columns()` / `get_eval_columns()` 헬퍼로 상호 배타적으로 분리해 모델 입력 파이프라인 혼입을 원천 차단한다.
+- **도메인·규제·시간대리·정의상 중복 제거(33개) + 무상태 통합(3→2개) + 독자 신용평가모형 분리(`INCLUDE_LC_PRICING_FEATURES=False`)**:
+  - 사후 누수 23개(`POST_ORIGINATION_LEAKAGE_DROP_COLS`)와 전단계 도메인·규제·시간대리·사전 정의 중복 10개(`url`, `policy_code`, `emp_title`, `title`, `zip_code`, `addr_state`, `initial_list_status`, `sec_app_earliest_cr_line`, `num_sats`, `num_rev_tl_bal_gt_0`)를 제거한다.
+  - 무상태 규칙 변환인 `fico_range_low/high → fico_avg`, `earliest_cr_line → credit_history_months`를 Stage-2 Parquet 생성 시점에 적용하고 원본 3개 컬럼을 제거한다(스키마 버전 `LABEL_RULE_VERSION = v3`으로 캐시 불일치 시 자동 재빌드).
+  - **독자 신용평가모형 기준(`INCLUDE_LC_PRICING_FEATURES = False`)**: LendingClub이 자체 스코어카드로 부여한 `grade`, `sub_grade`, `int_rate`, `installment` 4개는 모델 입력(`get_feature_columns()`)에서 제외하되, MIRR 현금흐름 계산(`installment`), 수익률 진단(`grade`, `int_rate`), 공식 등급 벤치마크(`lc_subgrade`의 `sub_grade`)를 위해 Parquet 내부에는 평가·벤치마크 전용(`get_eval_columns()`)으로 보존한다(향후 투자자 가격 포함 모드로 비교할 수 있도록 토글 상수로 분리).
+  - **다중공선성 변수의 Parquet 보존**: `total_acc` 합산 항등식이나 `tot_cur_bal`–`tot_hi_cred_lim` 등 다중공선성 변수는 트리 모델(XGBoost·RandomForest)에서 예측력을 해치지 않고 분기 표현력에 기여하므로 전단계 Parquet에서는 제거하지 않고, 3단계 로지스틱 파이프라인 내부에서만 `VIF <= 10`으로 축소한다.
 - **무손실 파싱 및 정밀도 보존**: `int_rate`/`revol_util`/`rf_rate`는 `float64`, `term_m`은 `Int64`, `target_default`는 `int64`, 날짜 3종(`issue_d`, `earliest_cr_line`, `last_pymnt_d`)은 `datetime64`로 무손실 변환하며 `assert_no_downcast_numeric_dtypes()`로 다운캐스팅을 금지한다. 미국 국채수익률(`us_treasury_3y_5y_monthly.csv`)은 발행월·만기(3y/5y) 기준 연환산 소수(`rf_rate`, 예: `1.05% → 0.0105`)로 조인해 결측 0건을 검증했다.
 - **Test 봉인 가드**: `load_plan_a_development()`가 Parquet 읽기 단계에서 Train·Validation만 읽고 `issue_ym <= "2014-12"`를 검사해, 2단계 및 3단계 튜닝 중 봉인된 Test(`2015-01 ~ 2015-04`) 조회를 코드 수준에서 차단했다.
 

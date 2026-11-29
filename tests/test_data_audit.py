@@ -8,6 +8,9 @@ import pytest
 
 from src.data_audit import (
     EVALUATION_ONLY_COLS,
+    LC_PRICING_COLS,
+    ORIGINATION_STAGE1_DROP_CANDIDATES,
+    ORIGINATION_STATELESS_MERGE_COLS,
     PLAN_A_EXPANDING_CV_FOLDS,
     PLAN_A_SPLIT_BOUNDS,
     PLAN_A_START_YM,
@@ -27,8 +30,17 @@ from src.data_audit import (
 
 
 def test_leakage_and_eval_sets_are_disjoint() -> None:
-    overlap = set(POST_ORIGINATION_LEAKAGE_DROP_COLS) & set(EVALUATION_ONLY_COLS)
-    assert not overlap, f"Overlapping columns between leakage and eval-only: {overlap}"
+    buckets = [
+        set(POST_ORIGINATION_LEAKAGE_DROP_COLS),
+        set(EVALUATION_ONLY_COLS),
+        set(ORIGINATION_STAGE1_DROP_CANDIDATES),
+        set(ORIGINATION_STATELESS_MERGE_COLS),
+        set(LC_PRICING_COLS),
+    ]
+    for i in range(len(buckets)):
+        for j in range(i + 1, len(buckets)):
+            overlap = buckets[i] & buckets[j]
+            assert not overlap, f"Overlapping governance sets ({i}, {j}): {overlap}"
 
 
 def test_classify_all_columns_partitions_cleanly() -> None:
@@ -38,6 +50,9 @@ def test_classify_all_columns_partitions_cleanly() -> None:
         "loan_status",
         "loan_amnt",
         "int_rate",
+        "fico_range_low",
+        "initial_list_status",
+        "num_sats",
         "total_pymnt",
         "last_fico_range_low",
         "hardship_flag",
@@ -47,7 +62,13 @@ def test_classify_all_columns_partitions_cleanly() -> None:
     assert len(tbl) == len(cols)
     by_col = tbl.set_index("column")
     assert by_col.loc["loan_amnt", "category"] == "(a) 심사 시점 허용 입력 변수"
+    assert by_col.loc["loan_amnt", "stage1_action"] == "KEEP_FEATURE"
     assert by_col.loc["loan_amnt", "also_used_in_eval"] == True  # noqa: E712
+    assert by_col.loc["int_rate", "category"] == "(a) 심사 시점 허용 입력 변수"
+    assert by_col.loc["int_rate", "stage1_action"].startswith("HOLD_OUT_LC_PRICING")
+    assert by_col.loc["fico_range_low", "stage1_action"].startswith("MERGE_AND_DROP")
+    assert by_col.loc["initial_list_status", "stage1_action"].startswith("DROP_CANDIDATE")
+    assert by_col.loc["num_sats", "stage1_action"].startswith("DROP_CANDIDATE")
     assert by_col.loc["last_fico_range_low", "category"] == "(b) 사후 누수 차단 변수"
     assert by_col.loc["total_pymnt", "category"] == "(c) 수익률/국채 비교 평가 전용 변수"
     assert by_col.loc["url", "stage1_action"].startswith("DROP_CANDIDATE")

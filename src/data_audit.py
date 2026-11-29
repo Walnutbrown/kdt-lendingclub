@@ -63,12 +63,36 @@ ORIGINATION_ALSO_USED_IN_EVAL: set[str] = {
     "installment",
 }
 
-# Origination-time variables that carry no predictive signal or raw identifier/free-text noise.
+# Origination-time variables dropped before modeling (Stage-1/2 Parquet generation) by
+# domain, governance, temporal-proxy, or Data-Dictionary definitional equivalence rules.
 ORIGINATION_STAGE1_DROP_CANDIDATES: dict[str, str] = {
     "url": "LendingClub 내부 URL (id 포함 단순 링크, 예측력 없음)",
     "policy_code": "단일 상수(1.0) 여부 확인 후 분산 0이면 제거",
-    "emp_title": "초고카디널리티 자유 텍스트 (Stage-1 경량화 시 제거 또는 별도 NLP 피처 검토)",
+    "emp_title": "초고카디널리티 자유 텍스트 (Stage-1 경량화 시 제거)",
     "title": "고카디널리티 자유 텍스트 (purpose와 중복, Stage-1 경량화 시 제거)",
+    "zip_code": "고카디널리티 우편번호 (예측력 미약 및 지역 차별 규제 이슈로 제거)",
+    "addr_state": "주(State) 지역 변수 (예측력 미약 및 공정대출 지역 차별 이슈로 제거)",
+    "initial_list_status": "기관 통매각(w) 채널 배정 변수 (연도별 비중 급변 시간 추세 대리변수로 제거)",
+    "sec_app_earliest_cr_line": "공동신청자 신용개설일 문자열 (주 실험 구간 전량 결측으로 제거)",
+    "num_sats": "정상 계좌 수 (신규 심사 시점 정의상 open_acc와 동일 의미 중복으로 제거)",
+    "num_rev_tl_bal_gt_0": "잔액>0 리볼빙 계좌 수 (정의상 num_actv_rev_tl과 동일 의미 중복으로 제거)",
+}
+
+# Origination-time variables merged into lossless derived columns during Stage-2 Parquet creation.
+ORIGINATION_STATELESS_MERGE_COLS: dict[str, str] = {
+    "fico_range_low": "무상태 평균 fico_avg = (fico_range_low + fico_range_high) / 2 파생 후 원본 제거",
+    "fico_range_high": "무상태 평균 fico_avg = (fico_range_low + fico_range_high) / 2 파생 후 원본 제거",
+    "earliest_cr_line": "발행월 대비 신용이력 개월 수 credit_history_months 파생 후 원본 제거",
+}
+
+# LendingClub endogenous pricing / rating outputs.
+# Under the Pure Borrower Scorecard mode (default), these are held in Parquet ONLY for
+# MIRR cashflow calculation, diagnostics, and the lc_subgrade benchmark — excluded from model X.
+LC_PRICING_COLS: dict[str, str] = {
+    "grade": "LendingClub 부여 신용등급 (모델 입력 제외; 수익률 진단 전용 보존)",
+    "sub_grade": "LendingClub 부여 세부등급 (독자 모형 입력 제외; lc_subgrade 벤치마크 전용 보존)",
+    "int_rate": "LendingClub 부여 약정 이자율 (독자 모형 입력 제외; 수익률 진단 전용 보존)",
+    "installment": "월 원리금 균등상환액 (int_rate 결정론적 함수라 독자 모형 입력 제외; MIRR 현금흐름 전용 보존)",
 }
 
 # "Default" (121+ days past due, pre-charge-off) is a final default outcome (2026-11-29 team decision, P2-1).
@@ -138,8 +162,14 @@ def classify_all_columns(columns: Iterable[str]) -> pd.DataFrame:
         else:
             group = "(a) 심사 시점 허용 입력 변수"
             if col in ORIGINATION_STAGE1_DROP_CANDIDATES:
-                stage1_action = "DROP_CANDIDATE (비예측/고카디널리티)"
+                stage1_action = "DROP_CANDIDATE (비예측/고카디널리티/시간대리/정의중복)"
                 rationale = ORIGINATION_STAGE1_DROP_CANDIDATES[col]
+            elif col in ORIGINATION_STATELESS_MERGE_COLS:
+                stage1_action = "MERGE_AND_DROP (파생 통합 후 원본 제거)"
+                rationale = ORIGINATION_STATELESS_MERGE_COLS[col]
+            elif col in LC_PRICING_COLS:
+                stage1_action = "HOLD_OUT_LC_PRICING (독자 모형 입력 제외·평가/벤치마크 보존)"
+                rationale = LC_PRICING_COLS[col]
             else:
                 stage1_action = "KEEP_FEATURE"
                 rationale = "대출 심사·승인 시점에 확정되는 차주·신용·계약 정보"

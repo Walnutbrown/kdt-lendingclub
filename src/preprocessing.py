@@ -15,8 +15,10 @@ from src.colab_env import find_project_root
 from src.data_audit import (
     DEFAULT_STATUSES,
     EVALUATION_ONLY_COLS,
+    LC_PRICING_COLS,
     MATURE_RESOLVED_STATUSES,
     ORIGINATION_STAGE1_DROP_CANDIDATES,
+    ORIGINATION_STATELESS_MERGE_COLS,
     PLAN_A_SPLIT_BOUNDS,
     POST_ORIGINATION_LEAKAGE_DROP_COLS,
     identify_banner_rows,
@@ -39,8 +41,19 @@ PLAN_A_DEV_END_YM = PLAN_A_SPLIT_BOUNDS[1][2]
 OOT_36M_START_YM = "2015-05"
 OOT_36M_END_YM = "2017-03"
 
-# Bump whenever the resolved/default label rule or MIRR inputs change so cached Parquets are rebuilt.
-LABEL_RULE_VERSION = "v2: resolved={Fully Paid, Charged Off, Default}; target_default={Charged Off, Default}"
+# Bump whenever the resolved/default label rule, pre-modeling drop/merge schema, or MIRR inputs change.
+LABEL_RULE_VERSION = (
+    "v3: resolved={Fully Paid, Charged Off, Default}; "
+    "stage2_drops+fico_avg+credit_history_months"
+)
+
+# Feature-governance switch:
+#   False (default) -> Pure Borrower Scorecard: excludes LC pricing/rating outputs
+#                      (grade, sub_grade, int_rate, installment) from model features X,
+#                      while preserving them in Parquet for MIRR, diagnostics, and lc_subgrade benchmark.
+#   True            -> Investor Pricing-Augmented mode: includes sub_grade, int_rate, installment in X
+#                      (grade remains excluded as a deterministic coarsening of sub_grade).
+INCLUDE_LC_PRICING_FEATURES: bool = False
 
 STAGE1_DROP_COLS: frozenset[str] = frozenset(POST_ORIGINATION_LEAKAGE_DROP_COLS) | frozenset(
     ORIGINATION_STAGE1_DROP_CANDIDATES
@@ -56,7 +69,12 @@ DERIVED_EVAL_ONLY_COLS: frozenset[str] = frozenset(
     }
 )
 
-ALL_EVAL_ONLY_COLS: frozenset[str] = frozenset(EVALUATION_ONLY_COLS) | DERIVED_EVAL_ONLY_COLS
+BASE_EVAL_ONLY_COLS: frozenset[str] = frozenset(EVALUATION_ONLY_COLS) | DERIVED_EVAL_ONLY_COLS
+ALL_EVAL_ONLY_COLS: frozenset[str] = (
+    BASE_EVAL_ONLY_COLS | frozenset({"grade"})
+    if INCLUDE_LC_PRICING_FEATURES
+    else BASE_EVAL_ONLY_COLS | frozenset(LC_PRICING_COLS)
+)
 
 # Low-cardinality categorical columns converted to pandas 'category' without numeric downcasting.
 LOW_CARDINALITY_CATEGORY_COLS: tuple[str, ...] = (
@@ -67,8 +85,6 @@ LOW_CARDINALITY_CATEGORY_COLS: tuple[str, ...] = (
     "verification_status",
     "loan_status",
     "purpose",
-    "addr_state",
-    "initial_list_status",
     "application_type",
     "verification_status_joint",
     "split_plan_a",
@@ -118,16 +134,34 @@ def assert_no_downcast_numeric_dtypes(df: pd.DataFrame) -> None:
         )
 
 
-def get_eval_columns(columns: Iterable[str]) -> list[str]:
-    """Return evaluation-only columns present in ``columns`` (never feed to ML models)."""
-    return [c for c in columns if c in ALL_EVAL_ONLY_COLS]
+def _active_eval_only_cols(include_lc_pricing: bool | None = None) -> frozenset[str]:
+    use_pricing = INCLUDE_LC_PRICING_FEATURES if include_lc_pricing is None else include_lc_pricing
+    if use_pricing:
+        return BASE_EVAL_ONLY_COLS | frozenset({"grade"})
+    return BASE_EVAL_ONLY_COLS | frozenset(LC_PRICING_COLS)
 
 
-def get_feature_columns(columns: Iterable[str]) -> list[str]:
+def get_eval_columns(
+    columns: Iterable[str],
+    *,
+    include_lc_pricing: bool | None = None,
+) -> list[str]:
+    """Return evaluation/benchmark-only columns present in ``columns`` (never feed to ML models)."""
+    eval_set = _active_eval_only_cols(include_lc_pricing)
+    return [c for c in columns if c in eval_set]
+
+
+def get_feature_columns(
+    columns: Iterable[str],
+    *,
+    include_lc_pricing: bool | None = None,
+) -> list[str]:
     """Return origination-time allowed model feature columns, strictly excluding leakage & eval-only."""
     col_list = list(columns)
     assert_no_leakage_columns(col_list)
-    excluded = ALL_EVAL_ONLY_COLS | STAGE1_DROP_COLS
+    excluded = _active_eval_only_cols(include_lc_pricing) | STAGE1_DROP_COLS | frozenset(
+        ORIGINATION_STATELESS_MERGE_COLS
+    )
     return [c for c in col_list if c not in excluded]
 
 
@@ -239,9 +273,23 @@ def clean_and_enrich_chunk(
     df["issue_ym"] = df["issue_d"].dt.to_period("M").astype("string")
 
     if "earliest_cr_line" in df.columns:
-        df["earliest_cr_line"] = _parse_month_year_lossless(
-            df["earliest_cr_line"], "earliest_cr_line"
-        )
+        ecl = _parse_month_year_lossless(df["earliest_cr_line"], "earliest_cr_line")
+        df["credit_history_months"] = (
+            (df["issue_d"].dt.year - ecl.dt.year) * 12
+            + (df["issue_d"].dt.month - ecl.dt.month)
+        ).astype("float64")
+        df = df.drop(columns=["earliest_cr_line"])
+
+    if "fico_range_low" in df.columns and "fico_range_high" in df.columns:
+        df["fico_avg"] = (
+            (
+                pd.to_numeric(df["fico_range_low"], errors="raise").astype("float64")
+                + pd.to_numeric(df["fico_range_high"], errors="raise").astype("float64")
+            )
+            / 2.0
+        ).astype("float64")
+        df = df.drop(columns=["fico_range_low", "fico_range_high"])
+
     if "last_pymnt_d" in df.columns:
         df["last_pymnt_d"] = _parse_month_year_lossless(df["last_pymnt_d"], "last_pymnt_d")
 

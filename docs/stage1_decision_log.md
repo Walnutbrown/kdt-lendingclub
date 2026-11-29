@@ -107,7 +107,7 @@
 
 ### 2. 선택한 이유
 - **141개 변수 상호배타적 3분류 확정 (`src/data_audit.py`)**:
-  - **(a) 심사 시점 허용 입력 변수 (104개)**: 유지 후보 100개 + 비예측/고카디널리티 제거 후보 4개(`url`, `policy_code` 단일 상수 `1.0`, `emp_title`, `title`). *(행 정제: 비데이터 배너 1건 + 비정책 대출 2,749건 제거, 중복 ID 0건 확인)*
+  - **(a) 심사 시점 허용 입력 변수 (104개)**: 순수 차주 입력 유지 87개 + 전단계 도메인·규제·시간대리·정의상 중복 제거 10개(`url`, `policy_code` 단일 상수 `1.0`, `emp_title`, `title`, `zip_code`, `addr_state`, `initial_list_status`, `sec_app_earliest_cr_line`, `num_sats`, `num_rev_tl_bal_gt_0`) + 무상태 통합 원본 3개(`fico_range_low/high → fico_avg`, `earliest_cr_line → credit_history_months`) + 독자 신용평가모형 기준 보류(평가·벤치마크 전용 보존) 4개(`grade`, `sub_grade`, `int_rate`, `installment`). *(행 정제: 비데이터 배너 1건 + 비정책 대출 2,749건 제거, 중복 ID 0건 확인)*
   - **(b) 사후 누수 차단 변수 (23개)**: `last_fico_range_*`, `out_prncp*`, `next_pymnt_d`, `last_credit_pull_d`, `pymnt_plan`, `hardship_*` 15개, `debt_settlement_flag` → 1차 정제 시 즉시 DROP.
   - **(c) 수익률/국채 비교 평가 전용 변수 (14개)**: `id`, `issue_d`, `loan_status`, `funded_amnt*`, `total_pymnt*`, `total_rec_*`, `recoveries`, `collection_recovery_fee`, `last_pymnt_*` → 모델 입력 절대 금지, 평가 전용 보존.
 - **수치 해상도 축소(`float32`, `Int16`, `int8`) 전면 배제**: 금융 이자율·현금흐름·MIRR·초과수익률 계산 및 모델 학습에서 불필요한 부동소수점 정밀도 손실을 피하기 위해 모든 강제 다운캐스팅 코드를 제거하고 기본 `float64`/`Int64`/`int64`를 유지했다.

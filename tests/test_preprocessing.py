@@ -11,7 +11,9 @@ import pytest
 
 from src.data_audit import (
     EVALUATION_ONLY_COLS,
+    LC_PRICING_COLS,
     ORIGINATION_STAGE1_DROP_CANDIDATES,
+    ORIGINATION_STATELESS_MERGE_COLS,
     POST_ORIGINATION_LEAKAGE_DROP_COLS,
 )
 from src.preprocessing import (
@@ -71,6 +73,10 @@ def _make_raw_row(
         "earliest_cr_line": earliest_cr_line,
         "fico_range_low": 700.0,
         "fico_range_high": 704.0,
+        "open_acc": 8.0,
+        "num_sats": 8.0,
+        "num_actv_rev_tl": 4.0,
+        "num_rev_tl_bal_gt_0": 4.0,
         "revol_util": revol_util,
         "initial_list_status": "w",
         "total_pymnt": total_pymnt,
@@ -189,9 +195,14 @@ def test_build_stage1_parquets_end_to_end(tmp_path: Path) -> None:
     df_a = pd.read_parquet(summary.plan_a_path)
     df_oot = pd.read_parquet(summary.oot_36m_path)
 
-    # 1. Zero leakage columns and zero Stage-1 non-predictive drop columns
+    # 1. Zero leakage columns, zero Stage-1/2 drop columns, and raw stateless-merge sources removed
     assert len(set(df_a.columns) & set(POST_ORIGINATION_LEAKAGE_DROP_COLS)) == 0
     assert len(set(df_a.columns) & set(ORIGINATION_STAGE1_DROP_CANDIDATES)) == 0
+    assert len(set(df_a.columns) & set(ORIGINATION_STATELESS_MERGE_COLS)) == 0
+    assert {"fico_avg", "credit_history_months", "open_acc", "num_actv_rev_tl"} <= set(df_a.columns)
+    assert {"num_sats", "num_rev_tl_bal_gt_0", "initial_list_status", "addr_state", "zip_code"}.isdisjoint(
+        set(df_a.columns)
+    )
     assert_no_leakage_columns(df_a.columns)
     assert_no_leakage_columns(df_oot.columns)
 
@@ -218,21 +229,30 @@ def test_build_stage1_parquets_end_to_end(tmp_path: Path) -> None:
     assert str(df_a["int_rate"].dtype) == "float64"
     assert str(df_a["revol_util"].dtype) == "float64"
     assert str(df_a["rf_rate"].dtype) == "float64"
+    assert str(df_a["fico_avg"].dtype) == "float64"
+    assert str(df_a["credit_history_months"].dtype) == "float64"
     assert str(df_a["term_m"].dtype) == "Int64"
     assert str(df_a["target_default"].dtype) == "int64"
     assert pd.api.types.is_datetime64_any_dtype(df_a["issue_d"])
-    assert pd.api.types.is_datetime64_any_dtype(df_a["earliest_cr_line"])
     assert pd.api.types.is_datetime64_any_dtype(df_a["last_pymnt_d"])
     assert np.isclose(df_a.loc[df_a["id"] == "100003", "int_rate"].iloc[0], 10.25)
     assert np.isclose(df_a.loc[df_a["id"] == "100003", "revol_util"].iloc[0], 31.5)
+    assert np.isclose(df_a.loc[df_a["id"] == "100003", "fico_avg"].iloc[0], 702.0)
+    assert np.isclose(df_a.loc[df_a["id"] == "100003", "credit_history_months"].iloc[0], 92.0)  # Sep-2012 - Jan-2005
 
-    # 5. Schema separation: features vs eval-only are mutually exclusive & cover all columns
+    # 5. Schema separation: Pure-Borrower default excludes LC pricing from features, toggle restores them
     feat_cols = get_feature_columns(df_a.columns)
     eval_cols = get_eval_columns(df_a.columns)
     assert set(feat_cols).isdisjoint(set(eval_cols))
     assert set(feat_cols) | set(eval_cols) == set(df_a.columns)
     assert set(EVALUATION_ONLY_COLS).issubset(set(eval_cols))
     assert set(ALL_EVAL_ONLY_COLS).issubset(set(eval_cols))
+    assert set(LC_PRICING_COLS).isdisjoint(set(feat_cols))
+    assert set(LC_PRICING_COLS).issubset(set(eval_cols))
+
+    feat_with_pricing = get_feature_columns(df_a.columns, include_lc_pricing=True)
+    assert {"sub_grade", "int_rate", "installment"} <= set(feat_with_pricing)
+    assert "grade" not in set(feat_with_pricing)
 
     # 6. OOT 36m contains only 36-month loans
     assert set(df_oot["term_m"].dropna().unique()) == {36}
