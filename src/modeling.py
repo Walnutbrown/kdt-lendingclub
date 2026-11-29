@@ -38,10 +38,14 @@ from src.returns import (
 SEED: int = 42
 MAX_MISSING_RATE: float = 0.95
 LOGISTIC_MAX_ITER: int = 2000
+MAX_ABS_CORR: float = 0.995  # same "near-duplicate" threshold as the Fold 1 Train EDA (notebook 01, 4-1)
 # Dropped before the pipeline: raw dates (replaced by credit_history_months), FICO bounds (-> fico_avg),
-# high-cardinality zip_code (addr_state carries region), all-null co-applicant date string.
+# grade (a deterministic function of sub_grade, which becomes ordinal), high-cardinality zip_code
+# (addr_state carries region), all-null co-applicant date string.
+SUB_GRADE_ORDINAL: dict[str, float] = {f"{g}{n}": float(i * 5 + n) for i, g in enumerate("ABCDEFG") for n in range(1, 6)}
 RAW_DROP_COLS: tuple[str, ...] = (
     "earliest_cr_line",
+    "grade",
     "sec_app_earliest_cr_line",
     "fico_range_low",
     "fico_range_high",
@@ -66,6 +70,7 @@ def build_model_frame(df: pd.DataFrame) -> pd.DataFrame:
         emp.str.replace("< 1", "0", regex=False).str.extract(r"(\d+)")[0], errors="coerce"
     ).astype("float64")
     X["term_m"] = X["term_m"].astype("float64")
+    X["sub_grade"] = X["sub_grade"].astype("string").map(SUB_GRADE_ORDINAL).astype("float64")  # A1=1 ... G5=35
     X = X.drop(columns=[c for c in RAW_DROP_COLS if c in X.columns])
     for c in X.columns:
         if not pd.api.types.is_numeric_dtype(X[c]):
@@ -86,6 +91,33 @@ class DropSparseColumns(BaseEstimator, TransformerMixin):
         nunique = X.nunique(dropna=True)
         self.keep_columns_ = [c for c in X.columns if miss[c] <= self.max_missing and nunique[c] > 1]
         self.dropped_columns_ = [c for c in X.columns if c not in self.keep_columns_]
+        return self
+
+    def transform(self, X: pd.DataFrame) -> pd.DataFrame:
+        return X[self.keep_columns_]
+
+
+class DropCorrelatedColumns(BaseEstimator, TransformerMixin):
+    """Drop near-duplicate numeric columns: for each pair with fit-data |Pearson corr| >= ``threshold``,
+    the later column (in input order) is dropped. Correlations come from fit data only."""
+
+    def __init__(self, threshold: float = MAX_ABS_CORR):
+        self.threshold = threshold
+
+    def fit(self, X: pd.DataFrame, y=None):
+        num = [c for c in X.columns if pd.api.types.is_numeric_dtype(X[c])]
+        corr = X[num].corr().abs().to_numpy()
+        drop: set[str] = set()
+        self.dropped_pairs_ = []
+        for i, a in enumerate(num):
+            if a in drop:
+                continue
+            for j in range(i + 1, len(num)):
+                if num[j] not in drop and corr[i, j] >= self.threshold:
+                    drop.add(num[j])
+                    self.dropped_pairs_.append((a, num[j], float(corr[i, j])))
+        self.dropped_columns_ = [c for c in X.columns if c in drop]
+        self.keep_columns_ = [c for c in X.columns if c not in drop]
         return self
 
     def transform(self, X: pd.DataFrame) -> pd.DataFrame:
@@ -165,7 +197,7 @@ def build_pipeline(model_type: str, params: dict) -> Pipeline:
     else:
         raise ValueError(f"Unknown model_type: {model_type!r}")
     pre = ColumnTransformer([("num", num_branch, num), ("cat", onehot, cat)], verbose_feature_names_out=False)
-    return Pipeline([("drop_sparse", DropSparseColumns()), ("pre", pre), ("clf", clf)])
+    return Pipeline([("drop_sparse", DropSparseColumns()), ("drop_corr", DropCorrelatedColumns()), ("pre", pre), ("clf", clf)])
 
 
 def _grid(fixed: dict, **axes: Sequence) -> list[dict]:
@@ -336,6 +368,7 @@ def save_final_policy(policy: FinalPolicy, out_dir: Path) -> tuple[Path, Path]:
         "approval_rate_q": policy.approval_rate_q, "pd_cutoff": policy.pd_cutoff,
         "train_period": list(policy.train_period), "n_train": policy.n_train,
         "dropped_sparse_columns": policy.pipeline.named_steps["drop_sparse"].dropped_columns_,
+        "dropped_correlated_columns": policy.pipeline.named_steps["drop_corr"].dropped_columns_,
     }
     meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return model_path, meta_path

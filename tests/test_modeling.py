@@ -14,6 +14,7 @@ from src.modeling import (
     build_pipeline,
     evaluate_frozen_policy,
     fit_final_policy,
+    DropCorrelatedColumns,
     fold_masks,
     grid_edge_params,
     holdout_fold_check,
@@ -47,6 +48,8 @@ def _synthetic_dev(n_per_month: int = 60, seed: int = 0) -> pd.DataFrame:
         "annual_inc": rng.uniform(2e4, 2e5, n),
         "dti": np.where(rng.uniform(size=n) < 0.2, np.nan, rng.uniform(0, 40, n)),
         "grade": pd.Categorical(rng.choice(list("ABCD"), n)),
+        "sub_grade": pd.Categorical(rng.choice(["A1", "B3", "C5", "D2"], n)),
+        "home_ownership": pd.Categorical(rng.choice(["RENT", "OWN", "MORTGAGE"], n)),
         "emp_length": pd.Categorical(rng.choice(["< 1 year", "3 years", "10+ years", None], n)),
         "earliest_cr_line": issue - pd.to_timedelta(rng.integers(400, 8000, n), unit="D"),
         "fico_range_low": rng.uniform(660, 800, n).round(),
@@ -186,3 +189,23 @@ def test_grid_edge_params_flags_boundary_values() -> None:
     assert grid_edge_params("x", {"a": 3, "b": 16, "fixed": 1}, grid) == ["a"]
     assert grid_edge_params("x", {"a": 1, "b": None, "fixed": 1}, grid) == ["a", "b"]  # None = largest
     assert grid_edge_params("x", {"a": 2, "b": 8, "fixed": 1}, grid) == ["b"]
+
+
+def test_drop_correlated_uses_fit_data_and_keeps_first_of_pair() -> None:
+    rng = np.random.default_rng(0)
+    a = rng.normal(size=500)
+    X_fit = pd.DataFrame({"a": a, "a_dup": a * 2 + 1e-4 * rng.normal(size=500), "b": rng.normal(size=500),
+                          "cat": rng.choice(["x", "y"], 500)})
+    step = DropCorrelatedColumns().fit(X_fit)
+    assert step.dropped_columns_ == ["a_dup"]
+    assert list(step.transform(X_fit).columns) == ["a", "b", "cat"]
+    # Decorrelated data at transform time does not change what was learned at fit time.
+    X_new = X_fit.assign(a_dup=rng.normal(size=500))
+    assert list(step.transform(X_new).columns) == ["a", "b", "cat"]
+
+
+def test_sub_grade_is_ordinal_and_grade_dropped() -> None:
+    X = build_model_frame(_synthetic_dev())
+    assert "grade" not in X.columns
+    assert X["sub_grade"].dtype == "float64"
+    assert set(X["sub_grade"].unique()) <= {1.0, 8.0, 15.0, 17.0}  # A1, B3, C5, D2
