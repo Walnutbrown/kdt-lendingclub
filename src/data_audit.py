@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Iterable
+from typing import Iterable, Sequence
 
 import numpy as np
 import pandas as pd
@@ -71,43 +71,49 @@ ORIGINATION_STAGE1_DROP_CANDIDATES: dict[str, str] = {
     "title": "고카디널리티 자유 텍스트 (purpose와 중복, Stage-1 경량화 시 제거)",
 }
 
-MATURE_RESOLVED_STATUSES: set[str] = {"Fully Paid", "Charged Off"}
+# "Default" (121+ days past due, pre-charge-off) is a final default outcome (2026-11-29 team decision, P2-1).
+DEFAULT_STATUSES: frozenset[str] = frozenset({"Charged Off", "Default"})
+MATURE_RESOLVED_STATUSES: set[str] = {"Fully Paid", *DEFAULT_STATUSES}
 NON_POLICY_STATUS_PREFIX = "Does not meet the credit policy."
+
+# Start = first month where no model-usable bureau feature is structurally absent (>=50% missing);
+# verified in 01 notebook via find_feature_availability_start(). End = 60m >=98% maturity cutoff.
+PLAN_A_START_YM = "2012-09"
 
 # Canonical Plan A chronological split (60/20/20-closest monthly boundaries, 36m & 60m both >=98% mature)
 PLAN_A_SPLIT_BOUNDS: list[tuple[str, str, str]] = [
-    ("Train", "2012-08", "2014-08"),
+    ("Train", PLAN_A_START_YM, "2014-08"),
     ("Validation", "2014-09", "2014-12"),
     ("Test", "2015-01", "2015-04"),
 ]
 
-# 4-Fold Expanding Window Time-Series CV strictly inside Development (2012-08 ~ 2014-12).
-# Fold 4 matches the primary OOT Train/Validation holdout boundary; Test (2015-01 ~ 2015-04) remains locked.
+# 4-Fold Expanding Window Time-Series CV strictly inside Development (PLAN_A_START_YM ~ 2014-12).
+# Fold 4 matches the primary Train/Validation holdout boundary; Test (2015-01 ~ 2015-04) remains locked.
 PLAN_A_EXPANDING_CV_FOLDS: list[dict[str, str]] = [
     {
         "fold": "Fold 1",
-        "train_start": "2012-08",
+        "train_start": PLAN_A_START_YM,
         "train_end": "2013-11",
         "val_start": "2013-12",
         "val_end": "2014-02",
     },
     {
         "fold": "Fold 2",
-        "train_start": "2012-08",
+        "train_start": PLAN_A_START_YM,
         "train_end": "2014-02",
         "val_start": "2014-03",
         "val_end": "2014-05",
     },
     {
         "fold": "Fold 3",
-        "train_start": "2012-08",
+        "train_start": PLAN_A_START_YM,
         "train_end": "2014-05",
         "val_start": "2014-06",
         "val_end": "2014-08",
     },
     {
         "fold": "Fold 4 (Primary Holdout)",
-        "train_start": "2012-08",
+        "train_start": PLAN_A_START_YM,
         "train_end": "2014-08",
         "val_start": "2014-09",
         "val_end": "2014-12",
@@ -183,6 +189,30 @@ def identify_non_policy_rows(df: pd.DataFrame) -> pd.Series:
     return df["loan_status"].astype("string").str.startswith(NON_POLICY_STATUS_PREFIX, na=False)
 
 
+def find_feature_availability_start(
+    monthly_missing: pd.DataFrame,
+    reference_months: int = 12,
+    usable_max_missing: float = 0.05,
+    structural_threshold: float = 0.5,
+) -> tuple[str, list[str]]:
+    """Return (start_ym, usable_cols) from a month x feature missing-rate table (index 'YYYY-MM').
+
+    usable_cols: features whose mean missing rate over the last `reference_months` rows is below
+    `usable_max_missing` (i.e. features the model will actually use). start_ym: first month from which
+    no usable feature is structurally absent (missing >= `structural_threshold`) through the last month.
+    Pass a table that ends at the Train end so Validation/Test X never influences the choice.
+    """
+    mm = monthly_missing.sort_index()
+    usable = mm.columns[mm.tail(reference_months).mean() < usable_max_missing].tolist()
+    if not usable:
+        raise ValueError("No usable features in the reference window.")
+    absent = mm[usable].max(axis=1) >= structural_threshold
+    if absent.iloc[-1]:
+        raise ValueError("Usable features are structurally absent in the last month.")
+    last_absent_pos = int(np.flatnonzero(absent.to_numpy())[-1]) if absent.any() else -1
+    return str(mm.index[last_absent_pos + 1]), usable
+
+
 def compute_cohort_maturity(df: pd.DataFrame) -> pd.DataFrame:
     """Aggregate loan_status proportions by issue_month and term_months."""
     work = pd.DataFrame(
@@ -195,7 +225,7 @@ def compute_cohort_maturity(df: pd.DataFrame) -> pd.DataFrame:
 
     work["issue_ym"] = work["issue_dt"].dt.to_period("M").astype(str)
     work["is_fp"] = work["loan_status"] == "Fully Paid"
-    work["is_co"] = work["loan_status"] == "Charged Off"
+    work["is_co"] = work["loan_status"].isin(DEFAULT_STATUSES)  # n_co / pct_co count Charged Off + Default
     work["is_current"] = work["loan_status"] == "Current"
     work["is_resolved"] = work["is_fp"] | work["is_co"]
     work["is_other_active"] = ~(work["is_resolved"] | work["is_current"])
@@ -222,3 +252,182 @@ def compute_cohort_maturity(df: pd.DataFrame) -> pd.DataFrame:
         agg["n_resolved"] > 0, agg["n_co"] / agg["n_resolved"], np.nan
     )
     return agg
+
+
+def find_last_mature_ym(
+    mat_df: pd.DataFrame, term_val: int, threshold: float = 0.98, *, start_ym: str = "2012-01"
+) -> str:
+    """Last issue month (from ``start_ym``) before the first month whose ``resolved_rate < threshold``.
+
+    ``mat_df`` is ``compute_cohort_maturity`` output. If no month falls below, returns the last month.
+    """
+    sub = mat_df[(mat_df["term_m"] == term_val) & (mat_df["issue_ym"] >= start_ym)].sort_values("issue_ym")
+    if sub.empty:
+        raise ValueError(f"No cohorts for term {term_val} from {start_ym}.")
+    below = sub[sub["resolved_rate"] < threshold]
+    if below.empty:
+        return str(sub["issue_ym"].max())
+    before = sub[sub["issue_ym"] < below["issue_ym"].iloc[0]]
+    if before.empty:
+        raise ValueError(f"First month {below['issue_ym'].iloc[0]} is already below threshold {threshold}.")
+    return str(before["issue_ym"].max())
+
+
+def compute_feature_woe_iv(
+    series: pd.Series,
+    target: pd.Series,
+    *,
+    is_numeric: bool | None = None,
+    n_bins: int = 10,
+    min_cat_pct: float = 0.01,
+    smoothing: float = 0.5,
+) -> tuple[pd.DataFrame, dict[str, object]]:
+    """Compute in-sample WOE and IV for a single feature against binary target (1=bad, 0=good).
+
+    - Numeric features: quantile bins (up to `n_bins`, duplicate edges merged) + dedicated 'MISSING' bin.
+    - Categorical features: per-level bins with levels < `min_cat_pct` share grouped into 'RARE' + 'MISSING' bin.
+    - WOE = ln(%good / %bad) with `smoothing` (default 0.5) applied to any zero-count cell.
+    """
+    y = pd.Series(target).reset_index(drop=True)
+    s = pd.Series(series).reset_index(drop=True)
+    if len(s) != len(y):
+        raise ValueError(f"Feature length ({len(s)}) != target length ({len(y)}).")
+    if len(s) == 0:
+        raise ValueError("Cannot compute WOE/IV on empty input.")
+
+    numeric_flag = pd.api.types.is_numeric_dtype(s) if is_numeric is None else is_numeric
+    missing_mask = s.isna()
+
+    if numeric_flag:
+        non_null = pd.to_numeric(s[~missing_mask], errors="coerce")
+        # Treat any coerced NaNs as missing as well
+        if non_null.isna().any():
+            missing_mask = missing_mask | s.isna()
+            non_null = non_null.dropna()
+        bins = pd.Series(index=s.index, dtype="object")
+        ordered_non_missing_labels: list[str] = []
+        if len(non_null) > 0:
+            if non_null.nunique() == 1:
+                only_val = str(non_null.iloc[0])
+                bins.loc[non_null.index] = only_val
+                ordered_non_missing_labels = [only_val]
+            else:
+                q_binned = pd.qcut(non_null, q=n_bins, duplicates="drop")
+                ordered_non_missing_labels = [str(cat) for cat in q_binned.cat.categories]
+                bins.loc[non_null.index] = q_binned.astype(str)
+        if missing_mask.any():
+            bins.loc[missing_mask] = "MISSING"
+        bin_order = ordered_non_missing_labels + (["MISSING"] if missing_mask.any() else [])
+        dtype_group = "numeric"
+    else:
+        s_str = s.astype("string")
+        total_n = len(s_str)
+        non_null_str = s_str[~missing_mask]
+        vc = non_null_str.value_counts(dropna=True)
+        rare_levels = set(vc[vc / total_n < min_cat_pct].index.tolist())
+        bins = s_str.where(~missing_mask, other="MISSING").astype("object")
+        if rare_levels:
+            bins = bins.where(~bins.isin(rare_levels), other="RARE")
+        # Order non-missing levels by count desc, then RARE, then MISSING
+        counts = bins.value_counts()
+        regular = [lvl for lvl in counts.index if lvl not in {"RARE", "MISSING"}]
+        bin_order = regular + (["RARE"] if "RARE" in counts.index else []) + (
+            ["MISSING"] if "MISSING" in counts.index else []
+        )
+        dtype_group = "categorical"
+
+    work = pd.DataFrame({"bin": bins, "y": y.astype(int)})
+    grouped = (
+        work.groupby("bin", observed=False)["y"]
+        .agg(n_total="size", n_bad="sum")
+        .reindex(bin_order)
+        .reset_index()
+    )
+    grouped["n_good"] = grouped["n_total"] - grouped["n_bad"]
+    grouped["share_pct"] = grouped["n_total"] / len(work) * 100.0
+    grouped["default_rate_pct"] = grouped["n_bad"] / grouped["n_total"] * 100.0
+
+    g_adj = np.where(grouped["n_good"] == 0, smoothing, grouped["n_good"].astype("float64"))
+    b_adj = np.where(grouped["n_bad"] == 0, smoothing, grouped["n_bad"].astype("float64"))
+    pct_good = g_adj / g_adj.sum()
+    pct_bad = b_adj / b_adj.sum()
+    grouped["woe"] = np.log(pct_good / pct_bad)
+    grouped["iv_contrib"] = (pct_good - pct_bad) * grouped["woe"]
+
+    total_iv = float(grouped["iv_contrib"].sum())
+
+    if "MISSING" in set(grouped["bin"]):
+        miss_row = grouped.loc[grouped["bin"] == "MISSING"].iloc[0]
+        missing_share_pct = float(miss_row["share_pct"])
+        missing_default_rate_pct = float(miss_row["default_rate_pct"])
+    else:
+        missing_share_pct = 0.0
+        missing_default_rate_pct = float("nan")
+
+    if numeric_flag:
+        non_miss_bins = grouped[grouped["bin"] != "MISSING"]
+        if len(non_miss_bins) >= 2 and non_miss_bins["woe"].nunique() > 1:
+            rank_s = pd.Series(np.arange(len(non_miss_bins), dtype="float64"))
+            woe_s = non_miss_bins["woe"].reset_index(drop=True)
+            rho = float(rank_s.corr(woe_s, method="spearman"))
+            if pd.isna(rho):
+                woe_trend = "0"
+            elif rho >= 0.3:
+                woe_trend = "+"
+            elif rho <= -0.3:
+                woe_trend = "-"
+            else:
+                woe_trend = "non-mono"
+        else:
+            woe_trend = "0"
+    else:
+        woe_trend = "N/A"
+
+    bin_table = grouped[
+        ["bin", "n_total", "share_pct", "n_good", "n_bad", "default_rate_pct", "woe", "iv_contrib"]
+    ].copy()
+    summary = {
+        "dtype_group": dtype_group,
+        "n_bins": int(len(bin_table)),
+        "iv": total_iv,
+        "missing_share_pct": missing_share_pct,
+        "missing_default_rate_pct": missing_default_rate_pct,
+        "woe_trend": woe_trend,
+    }
+    return bin_table, summary
+
+
+def compute_woe_iv_table(
+    df: pd.DataFrame,
+    features: Sequence[str],
+    target_col: str = "y_default",
+    *,
+    numeric_cols: set[str] | None = None,
+    n_bins: int = 10,
+    min_cat_pct: float = 0.01,
+    smoothing: float = 0.5,
+) -> tuple[pd.DataFrame, dict[str, pd.DataFrame]]:
+    """Compute WOE/IV summary table (sorted by IV descending) and per-feature bin tables."""
+    target = df[target_col]
+    rows: list[dict[str, object]] = []
+    bin_tables: dict[str, pd.DataFrame] = {}
+
+    for col in features:
+        is_num = (col in numeric_cols) if numeric_cols is not None else None
+        bin_tbl, summary = compute_feature_woe_iv(
+            df[col],
+            target,
+            is_numeric=is_num,
+            n_bins=n_bins,
+            min_cat_pct=min_cat_pct,
+            smoothing=smoothing,
+        )
+        bin_tables[col] = bin_tbl
+        rows.append({"feature": col, **summary})
+
+    summary_df = (
+        pd.DataFrame(rows)
+        .sort_values("iv", ascending=False)
+        .reset_index(drop=True)
+    )
+    return summary_df, bin_tables
