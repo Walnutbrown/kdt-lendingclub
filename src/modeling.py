@@ -90,6 +90,35 @@ class DropSparseColumns(BaseEstimator, TransformerMixin):
         return X[self.keep_columns_]
 
 
+class ClipLogTransform(BaseEstimator, TransformerMixin):
+    """Clip each column to fit-data quantiles, then log1p non-negative right-skewed (skew > threshold) columns.
+
+    Binary columns (e.g. missing indicators) are left as is. All bounds and column choices come from fit data.
+    """
+
+    def __init__(self, lower: float = 0.01, upper: float = 0.99, skew_threshold: float = 1.0):
+        self.lower = lower
+        self.upper = upper
+        self.skew_threshold = skew_threshold
+
+    def fit(self, X, y=None):
+        X = np.asarray(X, dtype="float64")
+        self.lo_ = np.nanquantile(X, self.lower, axis=0)
+        self.hi_ = np.nanquantile(X, self.upper, axis=0)
+        Xc = np.clip(X, self.lo_, self.hi_)
+        binary = np.array([np.unique(col[~np.isnan(col)]).size <= 2 for col in Xc.T])
+        mean, std = np.nanmean(Xc, axis=0), np.nanstd(Xc, axis=0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            skew = np.nanmean(((Xc - mean) / std) ** 3, axis=0)
+        self.log_mask_ = (~binary) & (np.nanmin(Xc, axis=0) >= 0) & (np.nan_to_num(skew) > self.skew_threshold)
+        return self
+
+    def transform(self, X):
+        Xc = np.clip(np.asarray(X, dtype="float64"), self.lo_, self.hi_)
+        Xc[:, self.log_mask_] = np.log1p(Xc[:, self.log_mask_])
+        return Xc
+
+
 class SubGradeRateClassifier(BaseEstimator):
     """Benchmark: PD = fit-data default rate of the loan's ``sub_grade`` (unseen -> overall fit-data rate)."""
 
@@ -110,7 +139,7 @@ BENCHMARK_MODELS: frozenset[str] = frozenset({"lc_subgrade"})
 
 
 def build_pipeline(model_type: str, params: dict) -> Pipeline:
-    """Preprocessor + classifier. LR: indicator+median+scale; RF: indicator+median; XGB: NaN passthrough."""
+    """Preprocessor + classifier. LR: indicator+median+clip/log1p+scale; RF: indicator+median; XGB: NaN passthrough."""
     if model_type == "lc_subgrade":
         return Pipeline([("clf", SubGradeRateClassifier())])
     num = make_column_selector(dtype_include="number")
@@ -118,7 +147,7 @@ def build_pipeline(model_type: str, params: dict) -> Pipeline:
     onehot = OneHotEncoder(handle_unknown="ignore", sparse_output=False)
     impute = SimpleImputer(strategy="median", add_indicator=True)
     if model_type == "logistic":
-        num_branch = make_pipeline(impute, StandardScaler())
+        num_branch = make_pipeline(impute, ClipLogTransform(), StandardScaler())
         # lbfgs for pure L2 (fast, exact); saga is the only solver supporting L1 / elastic-net.
         solver = "lbfgs" if params.get("l1_ratio", 0.0) == 0.0 else "saga"
         clf = LogisticRegression(solver=solver, random_state=SEED, **params)

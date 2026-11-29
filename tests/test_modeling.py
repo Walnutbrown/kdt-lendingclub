@@ -158,3 +158,20 @@ def test_subgrade_benchmark_uses_train_rates_and_unseen_fallback() -> None:
     tr, _ = fold_masks(df["issue_ym"], FOLDS[0])
     f1 = res.oof.loc[res.oof["fold"] == "F1", "pd"]  # C3 never seen in F1 Train
     np.testing.assert_allclose(f1, df.loc[tr, "target_default"].mean())
+
+
+def test_clip_log_transform_uses_fit_data_only() -> None:
+    from src.modeling import ClipLogTransform
+
+    rng = np.random.default_rng(0)
+    skewed = rng.lognormal(10, 1, 1000)          # right-skewed, non-negative -> clip + log1p
+    symmetric = rng.normal(0, 1, 1000)           # not skewed -> clip only
+    binary = rng.integers(0, 2, 1000).astype(float)  # indicator -> untouched
+    t = ClipLogTransform().fit(np.column_stack([skewed, symmetric, binary]))
+    assert t.log_mask_.tolist() == [True, False, False]
+
+    out = t.transform(np.array([[1e12, 100.0, 1.0], [0.0, -100.0, 0.0]]))
+    assert out[0, 0] == pytest.approx(np.log1p(np.quantile(skewed, 0.99)))  # clipped at fit-data 99%
+    assert out[1, 0] == pytest.approx(np.log1p(np.quantile(skewed, 0.01)))
+    assert out[0, 1] == pytest.approx(np.quantile(symmetric, 0.99))
+    assert out[:, 2].tolist() == [1.0, 0.0]
