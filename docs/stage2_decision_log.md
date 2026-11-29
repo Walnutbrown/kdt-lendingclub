@@ -15,19 +15,19 @@
 
 ### 2. 선택한 이유
 - **단일 스트리밍 패스(`chunksize=250_000`) + 2종 `.parquet` 분리 생성**:
-  - 주 실험용 `data/processed/lendingclub_plan_a.parquet` (`2012-09 ~ 2015-04`, 36m+60m 종결 대출 **514,665행 × 118열**, 디스크 **57.41 MB**; P2-1 `Default` 포함 전 514,649행)
-  - 보조 장기 OOT 스트레스 테스트용 `data/processed/lendingclub_oot_36m.parquet` (`2015-05 ~ 2017-03`, 36m 종결 대출 **598,380행 × 118열**, 디스크 **72.58 MB**; P2-1 전 598,227행)
-- **도메인·규제·시간대리·정의상 중복 제거(33개) + 무상태 통합(3→2개) + 독자 신용평가모형 분리(`INCLUDE_LC_PRICING_FEATURES=False`)**:
-  - 사후 누수 23개(`POST_ORIGINATION_LEAKAGE_DROP_COLS`)와 전단계 도메인·규제·시간대리·사전 정의 중복 10개(`url`, `policy_code`, `emp_title`, `title`, `zip_code`, `addr_state`, `initial_list_status`, `sec_app_earliest_cr_line`, `num_sats`, `num_rev_tl_bal_gt_0`)를 제거한다.
-  - 무상태 규칙 변환인 `fico_range_low/high → fico_avg`, `earliest_cr_line → credit_history_months`를 Stage-2 Parquet 생성 시점에 적용하고 원본 3개 컬럼을 제거한다(스키마 버전 `LABEL_RULE_VERSION = v3`으로 캐시 불일치 시 자동 재빌드).
-  - **독자 신용평가모형 기준(`INCLUDE_LC_PRICING_FEATURES = False`)**: LendingClub이 자체 스코어카드로 부여한 `grade`, `sub_grade`, `int_rate`, `installment` 4개는 모델 입력(`get_feature_columns()`)에서 제외하되, MIRR 현금흐름 계산(`installment`), 수익률 진단(`grade`, `int_rate`), 공식 등급 벤치마크(`lc_subgrade`의 `sub_grade`)를 위해 Parquet 내부에는 평가·벤치마크 전용(`get_eval_columns()`)으로 보존한다(향후 투자자 가격 포함 모드로 비교할 수 있도록 토글 상수로 분리).
-  - **다중공선성 변수의 Parquet 보존**: `total_acc` 합산 항등식이나 `tot_cur_bal`–`tot_hi_cred_lim` 등 다중공선성 변수는 트리 모델(XGBoost·RandomForest)에서 예측력을 해치지 않고 분기 표현력에 기여하므로 전단계 Parquet에서는 제거하지 않고, 3단계 로지스틱 파이프라인 내부에서만 `VIF <= 10`으로 축소한다.
-- **무손실 파싱 및 정밀도 보존**: `int_rate`/`revol_util`/`rf_rate`는 `float64`, `term_m`은 `Int64`, `target_default`는 `int64`, 날짜 3종(`issue_d`, `earliest_cr_line`, `last_pymnt_d`)은 `datetime64`로 무손실 변환하며 `assert_no_downcast_numeric_dtypes()`로 다운캐스팅을 금지한다. 미국 국채수익률(`us_treasury_3y_5y_monthly.csv`)은 발행월·만기(3y/5y) 기준 연환산 소수(`rf_rate`, 예: `1.05% → 0.0105`)로 조인해 결측 0건을 검증했다.
+  - 주 실험용 `data/processed/lendingclub_plan_a.parquet` (`2012-09 ~ 2015-04`, 36m+60m 종결 대출 **514,665행 × 82열**, 디스크 **55.08 MB**; P2-1 `Default` 포함 전 514,649행)
+  - 보조 장기 OOT 스트레스 테스트용 `data/processed/lendingclub_oot_36m.parquet` (`2015-05 ~ 2017-03`, 36m 종결 대출 **598,380행 × 82열**, 디스크 **63.79 MB**; P2-1 전 598,227행)
+- **`01` 검진 결과 100% 직결 스키마 (원본 141열 → 정제 Parquet 82열 = 순수 차주 피처 60열 + 평가·벤치마크 전용 22열)**:
+  - 사후 누수 23개(`POST_ORIGINATION_LEAKAGE_DROP_COLS`), 도메인·규제·시간대리·정의중복 9개(`ORIGINATION_STAGE1_DROP_CANDIDATES`: `url`, `policy_code`, `emp_title`, `title`, `zip_code`, `addr_state`, `initial_list_status`, `num_sats`, `num_rev_tl_bal_gt_0`), 그리고 `01`에서 Fold 1 Train 결측 >95% 또는 단일 상수로 확인된 미도입 컬럼 30개(`ORIGINATION_UNINTRODUCED_COLS`: 2015-12 도입 14개 + 2015-10 공동차주 16개)를 Parquet 생성 시점에 일괄 제거해 **남은 60개 피처 중 전량 결측·상수 컬럼이 0개**임을 보장한다.
+  - 무상태 규칙 변환인 `term → term_m`(`Int64`), `fico_range_low/high → fico_avg`(`float64`), `earliest_cr_line → credit_history_months`(`float64`)를 Stage-2 Parquet 생성 시점에 적용하고 원본 4개 컬럼을 제거한다(스키마 버전 `LABEL_RULE_VERSION = v4`로 구버전 캐시 불일치 시 자동 재빌드).
+  - **독자 신용평가모형 기준(`INCLUDE_LC_PRICING_FEATURES = False`)**: LendingClub이 자체 스코어카드로 부여한 `grade`, `sub_grade`, `int_rate`, `installment` 4개는 모델 입력(`get_feature_columns()`)에서 제외하되, MIRR 현금흐름 계산(`installment`), 수익률 진단(`grade`, `int_rate`), 공식 등급 벤치마크(`lc_subgrade`의 `sub_grade`)를 위해 평가·벤치마크 전용(`get_eval_columns()`, 총 22열)으로 보존한다(향후 가격 포함 모드로 전환 시 토글 상수 한 줄로 재빌드 없이 복원 가능).
+  - **다중공선성 변수의 Parquet 보존**: `total_acc` 합산 항등식이나 `tot_cur_bal`–`tot_hi_cred_lim` 등 다중공선성 변수는 트리 모델(XGBoost·RandomForest)에서 무해하므로 Parquet에서는 제거하지 않고, 3단계 로지스틱 파이프라인 내부에서만 `VIF <= 10`으로 축소한다.
+- **무손실 파싱 및 정밀도 보존**: `int_rate`/`revol_util`/`rf_rate`/`fico_avg`/`credit_history_months`는 `float64`, `term_m`은 `Int64`, `target_default`는 `int64`, 보존 날짜 2종(`issue_d`, `last_pymnt_d`; `earliest_cr_line`은 파싱 후 경과개월수로 치환)은 `datetime64`로 무손실 변환하며 `assert_no_downcast_numeric_dtypes()`로 다운캐스팅을 금지한다. 미국 국채수익률(`us_treasury_3y_5y_monthly.csv`)은 발행월·만기(3y/5y) 기준 연환산 소수(`rf_rate`, 예: `1.05% → 0.0105`)로 조인해 결측 0건을 검증했다.
 - **Test 봉인 가드**: `load_plan_a_development()`가 Parquet 읽기 단계에서 Train·Validation만 읽고 `issue_ym <= "2014-12"`를 검사해, 2단계 및 3단계 튜닝 중 봉인된 Test(`2015-01 ~ 2015-04`) 조회를 코드 수준에서 차단했다.
 
 ### 3. 얻는 것과 한계
-- **얻는 것**: 원본 대비 디스크 용량을 약 **97.2% 절감**(2,026 MB → Plan A 57.41 MB)하면서도 수치 정밀도 손실 0%, 개발 구간 전체 RAM **348.24 MB**로 Colab에서 수 초 내에 적재·반복 실험이 가능하다.
-- **한계**: 2015-12 이후 도입된 변수(`open_acc_6m` 등)나 공동차주 변수(`sec_app_*`)가 Plan A에서 100% 결측 상태로 `.parquet`에 남아 있으므로, 3단계 모델링 `Pipeline` 내부에서 Fold별 Train 기준 분산 0 / 전량 결측 제거 단계를 반드시 포함해야 한다.
+- **얻는 것**: 원본 대비 디스크 용량을 약 **97.3% 절감**(2,026 MB → Plan A 55.08 MB)하면서도 수치 정밀도 손실 0%, 개발 구간 전체 RAM **243.40 MB**(구버전 118열 대비 약 30% 추가 절감) 및 유효 피처 60개 전량 가용 상태로 Colab에서 수 초 내에 적재·반복 실험이 가능하다.
+- **한계**: 공유 폴더에 기존 `v2` 스키마 Parquet이 올라가 있는 상태에서는 Colab 최초 실행 시 출처·버전 검증(`LABEL_RULE_VERSION = v4`)이 이를 거부하고 원본 CSV에서 자동 재빌드한다(약 1~2분 소요; 추후 공유 폴더 Parquet을 `v4`로 교체하면 즉시 재사용 가능). 또한 하위 기간 Fold에서의 우발적 희소성을 막기 위해 3단계 `Pipeline` 내부에도 `DropSparseColumns` 안전장치를 유지한다.
 
 ---
 
@@ -42,7 +42,7 @@
   - 개발 구간 실측 결과 `total_pymnt ≡ total_rec_prncp + total_rec_int + total_rec_late_fee + recoveries`가 최대 오차 `$0.01` 이내로 성립함을 확인했다.
   - 따라서 정기 상환 현금유입은 $C_{\text{reg}} = \max(\text{total\_pymnt} - \text{recoveries}, 0)$, 추심 수수료를 차감한 순회수금은 $C_{\text{rec,net}} = \max(\text{recoveries} - \text{collection\_recovery\_fee}, 0)$으로 정확히 분해했다(순현금흐름 음수 0건).
 - **매칭 미국 국채수익률(`rf_rate`) 재투자 + 계약 만기 기준 평가 지평($H = \max(\text{term\_m}, m_{\text{eff}})$)**:
-  - **원리금균등 상환 스케줄 (2026-11-29 변경, 이전: 1..m_eff 균등 분할)**: $k$ = 발행월부터 `last_pymnt_d`까지 개월 수(기존 $m_{\text{eff}}$ 엣지 처리 유지). 1..$n$월에 `installment`를 받고 $n = \min(k-1, \lfloor C_{\text{reg}} / \text{installment} \rfloor)$, $k$월에 나머지 $C_{\text{reg}} - n \cdot \text{installment}$(조기상환 일시금 또는 마지막 납입)를 받는다. 현금흐름 합은 정확히 $C_{\text{reg}}$다. `installment`는 심사 시점 변수라 피처 목록에 그대로 두고 평가에도 쓴다.
+  - **원리금균등 상환 스케줄 (2026-11-29 변경, 이전: 1..m_eff 균등 분할)**: $k$ = 발행월부터 `last_pymnt_d`까지 개월 수(기존 $m_{\text{eff}}$ 엣지 처리 유지). 1..$n$월에 `installment`를 받고 $n = \min(k-1, \lfloor C_{\text{reg}} / \text{installment} \rfloor)$, $k$월에 나머지 $C_{\text{reg}} - n \cdot \text{installment}$(조기상환 일시금 또는 마지막 납입)를 받는다. 현금흐름 합은 정확히 $C_{\text{reg}}$다. `installment`는 독자 신용평가모형 기준(`INCLUDE_LC_PRICING_FEATURES = False`)에서 모델 피처(`get_feature_columns()`)에서는 제외하고 평가 전용(`get_eval_columns()`)으로 Parquet에 보존해 MIRR 계산에 쓴다.
   - 부도 후 추심 순회수금은 $t_{\text{rec}} = \min(k + 5, H)$에 받는다(상각이 약 150일 연체 시점이므로 5개월, 이전 6개월).
   - 월간 재투자율 $r_{f,m} = (1 + r_f)^{1/12} - 1$(발행월 매칭 국채)로 모든 현금흐름을 계약 만기 시점 $H$까지 복리 재투자한 뒤(닫힌 형식 연금 FV) 연환산 MIRR을 계산한다:
     $$\text{MIRR} = \left(\frac{FV_{\text{reg}}(H) + FV_{\text{rec}}(H)}{\text{funded\_amnt}}\right)^{12 / H} - 1, \quad \text{Excess Return} = \text{MIRR} - r_f$$

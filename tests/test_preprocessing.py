@@ -14,6 +14,7 @@ from src.data_audit import (
     LC_PRICING_COLS,
     ORIGINATION_STAGE1_DROP_CANDIDATES,
     ORIGINATION_STATELESS_MERGE_COLS,
+    ORIGINATION_UNINTRODUCED_COLS,
     POST_ORIGINATION_LEAKAGE_DROP_COLS,
 )
 from src.preprocessing import (
@@ -198,6 +199,7 @@ def test_build_stage1_parquets_end_to_end(tmp_path: Path) -> None:
     # 1. Zero leakage columns, zero Stage-1/2 drop columns, and raw stateless-merge sources removed
     assert len(set(df_a.columns) & set(POST_ORIGINATION_LEAKAGE_DROP_COLS)) == 0
     assert len(set(df_a.columns) & set(ORIGINATION_STAGE1_DROP_CANDIDATES)) == 0
+    assert len(set(df_a.columns) & set(ORIGINATION_UNINTRODUCED_COLS)) == 0
     assert len(set(df_a.columns) & set(ORIGINATION_STATELESS_MERGE_COLS)) == 0
     assert {"fico_avg", "credit_history_months", "open_acc", "num_actv_rev_tl"} <= set(df_a.columns)
     assert {"num_sats", "num_rev_tl_bal_gt_0", "initial_list_status", "addr_state", "zip_code"}.isdisjoint(

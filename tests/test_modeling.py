@@ -66,8 +66,10 @@ def _synthetic_dev(n_per_month: int = 60, seed: int = 0) -> pd.DataFrame:
             "emp_length": pd.Categorical(rng.choice(["< 1 year", "3 years", "10+ years", None], n)),
             "credit_history_months": rng.uniform(12, 240, n),
             "fico_avg": rng.uniform(660, 800, n),
-            "application_type": pd.Categorical(["Individual"] * n),  # zero variance -> dropped
-            "sec_app_fico_range_low": np.nan,  # all missing -> dropped
+            "fold_const_col": pd.Categorical(["ConstantVal"] * n),  # zero variance in fold -> dropped
+            "fold_sparse_col": np.nan,  # all missing in fold -> dropped
+            "application_type": pd.Categorical(["Individual"] * n),  # Stage-2 unintroduced/const -> excluded in build_model_frame
+            "sec_app_fico_range_low": np.nan,  # Stage-2 unintroduced -> excluded in build_model_frame
             "term_m": pd.array(rng.choice([36, 60], n), dtype="Int64"),
             # LC endogenous pricing / rating (held out of X by default; kept in df for MIRR & benchmark)
             "grade": pd.Categorical(rng.choice(list("ABCD"), n)),
@@ -115,11 +117,11 @@ def test_preprocessing_statistics_fit_on_train_only(model_type: str) -> None:
     tr, va = fold_masks(df["issue_ym"], FOLDS[0])
     X_mod = X.copy()
     X_mod.loc[va, "dti"] = 1e6  # extreme Validation values must not move Train statistics
-    X_mod.loc[va, "sec_app_fico_range_low"] = 700.0  # observed only in Validation -> still dropped
+    X_mod.loc[va, "fold_sparse_col"] = 700.0  # observed only in Validation -> still dropped by Train rule
     params = LR_PARAMS if model_type == "logistic" else {"n_estimators": 10, "max_depth": 3}
     pipe = build_pipeline(model_type, params).fit(X_mod[tr], df["target_default"][tr])
     drop = pipe.named_steps["drop_sparse"]
-    assert {"sec_app_fico_range_low", "application_type"} <= set(drop.dropped_columns_)
+    assert {"fold_sparse_col", "fold_const_col"} <= set(drop.dropped_columns_)
     num = pipe.named_steps["pre"].named_transformers_["num"]
     imputer = num if model_type == "random_forest" else num.named_steps["impute"]
     dti_idx = list(imputer.feature_names_in_).index("dti")

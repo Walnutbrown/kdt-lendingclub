@@ -19,6 +19,7 @@ from src.data_audit import (
     MATURE_RESOLVED_STATUSES,
     ORIGINATION_STAGE1_DROP_CANDIDATES,
     ORIGINATION_STATELESS_MERGE_COLS,
+    ORIGINATION_UNINTRODUCED_COLS,
     PLAN_A_SPLIT_BOUNDS,
     POST_ORIGINATION_LEAKAGE_DROP_COLS,
     identify_banner_rows,
@@ -43,8 +44,8 @@ OOT_36M_END_YM = "2017-03"
 
 # Bump whenever the resolved/default label rule, pre-modeling drop/merge schema, or MIRR inputs change.
 LABEL_RULE_VERSION = (
-    "v3: resolved={Fully Paid, Charged Off, Default}; "
-    "stage2_drops+fico_avg+credit_history_months"
+    "v4: resolved={Fully Paid, Charged Off, Default}; "
+    "stage1_audit_drops+unintroduced_drops+fico_avg+credit_history_months"
 )
 
 # Feature-governance switch:
@@ -55,8 +56,10 @@ LABEL_RULE_VERSION = (
 #                      (grade remains excluded as a deterministic coarsening of sub_grade).
 INCLUDE_LC_PRICING_FEATURES: bool = False
 
-STAGE1_DROP_COLS: frozenset[str] = frozenset(POST_ORIGINATION_LEAKAGE_DROP_COLS) | frozenset(
-    ORIGINATION_STAGE1_DROP_CANDIDATES
+STAGE1_DROP_COLS: frozenset[str] = (
+    frozenset(POST_ORIGINATION_LEAKAGE_DROP_COLS)
+    | frozenset(ORIGINATION_STAGE1_DROP_CANDIDATES)
+    | frozenset(ORIGINATION_UNINTRODUCED_COLS)
 )
 
 # Columns added during Stage-1 preprocessing that belong strictly to evaluation/metadata.
@@ -85,8 +88,6 @@ LOW_CARDINALITY_CATEGORY_COLS: tuple[str, ...] = (
     "verification_status",
     "loan_status",
     "purpose",
-    "application_type",
-    "verification_status_joint",
     "split_plan_a",
 )
 

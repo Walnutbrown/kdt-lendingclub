@@ -90,7 +90,7 @@
 ### 2. 선택한 이유
 - **역할 분리(2-Layer Governance)**를 채택했다:
   1. **EDA 타깃 기반 건강검진 (WOE / IV)**: Fold 1~4 및 Test 전체에 대해 누수 0%를 보장하기 위해 **Fold 1 Train(`2012-09 ~ 2013-11`, 144,592건, 부도율 15.62%)**에서만 수행한다. 결측을 별도 `MISSING` bin으로 포함해 결측률이 다른 변수도 동일 표본에서 비교할 수 있게 WOE/IV(`src/data_audit.py::compute_woe_iv_table`)로 평가했다(수치형 59개 상위: `int_rate_num` IV `0.3564` / WOE 추세 `-`, `fico_range_low/high` `0.1001` / `+`, `dti` `0.0553` / `-`, `bc_open_to_buy` `0.0514` / `+`; 범주형 8개 상위: `grade` `0.3405`, `term` `0.1555`, `verification_status` `0.0375`, `purpose` `0.0221`, `emp_length` 결측 4.30%의 부도율 19.42%). 단, bin을 만든 동일 표본에서 계산한 in-sample IV는 낙관적이며 참고 지표일 뿐, 중복 쌍(`|corr| >= 0.995` 6쌍)과 도메인 방향성을 확인하는 용도로만 쓰고 **IV가 낮다고 변수를 미리 버리지 않는다**.
-  2. **변수 가용성 판단은 Train `X`로만**: 이전에는 Test 기간(2015년)까지 포함한 연도별 결측률로 "새로 가용해지는 변수"를 점검했으나, 이는 Test 기간 `X` 분포가 변수 판단에 들어가는 문제가 있어 제거했다. Train에서 결측 95% 초과·분산 0인 변수(28개, `open_acc_6m` 등 포함)는 어차피 학습할 수 없으므로 **Fold 1 Train 결측률만으로 같은 결론**이 나온다. 결측률 스캔은 Train 종료월(`2014-08`)까지로 제한했다.
+  2. **변수 가용성 판단은 Train `X`로만**: 이전에는 Test 기간(2015년)까지 포함한 연도별 결측률로 "새로 가용해지는 변수"를 점검했으나, 이는 Test 기간 `X` 분포가 변수 판단에 들어가는 문제가 있어 제거했다. Fold 1 Train에서 결측 95% 초과·분산 0인 심사 시점 변수 31개(`policy_code` + `ORIGINATION_UNINTRODUCED_COLS` 30개, `open_acc_6m`·`sec_app_*` 등)는 어차피 학습할 수 없으므로 **Fold 1 Train 결측률만으로 같은 결론**이 나온다(`01` 셀 17에서 `assert`로 검증 후 Stage-2 Parquet 생성 시 일괄 제거). 결측률 스캔은 Train 종료월(`2014-08`)까지로 제한했다.
   3. **1차 정제 `.parquet` 보존 + Fold별 동적 `Pipeline`**: `.parquet`에는 도메인상 명백한 제거 대상만 빼고 허용 변수를 보존하며, 실제 결측 대체·스케일링·인코딩·변수 선택은 2~3단계의 각 Expanding CV Fold `train` 내부에서 매번 독립적으로 `fit`한다.
 
 ### 3. 얻는 것과 한계
@@ -107,11 +107,11 @@
 
 ### 2. 선택한 이유
 - **141개 변수 상호배타적 3분류 확정 (`src/data_audit.py`)**:
-  - **(a) 심사 시점 허용 입력 변수 (104개)**: 순수 차주 입력 유지 87개 + 전단계 도메인·규제·시간대리·정의상 중복 제거 10개(`url`, `policy_code` 단일 상수 `1.0`, `emp_title`, `title`, `zip_code`, `addr_state`, `initial_list_status`, `sec_app_earliest_cr_line`, `num_sats`, `num_rev_tl_bal_gt_0`) + 무상태 통합 원본 3개(`fico_range_low/high → fico_avg`, `earliest_cr_line → credit_history_months`) + 독자 신용평가모형 기준 보류(평가·벤치마크 전용 보존) 4개(`grade`, `sub_grade`, `int_rate`, `installment`). *(행 정제: 비데이터 배너 1건 + 비정책 대출 2,749건 제거, 중복 ID 0건 확인)*
+  - **(a) 심사 시점 허용 입력 변수 (104개)**: 순수 차주 실사용 입력 유지 57개 + 무상태 통합 원본 4개(`term → term_m`, `fico_range_low/high → fico_avg`, `earliest_cr_line → credit_history_months`로 파생 3개 생성 → 실사용 순수 차주 피처 합계 **60개**) + 전단계 도메인·규제·시간대리·정의중복 제거 9개(`url`, `policy_code` 단일 상수 `1.0`, `emp_title`, `title`, `zip_code`, `addr_state`, `initial_list_status`, `num_sats`, `num_rev_tl_bal_gt_0`) + Plan A 학습구간 미도입(>95% 결측)·단일상수 제거 30개(`2015-12` 도입 14개 + `2015-10` 공동차주 16개, `01` 노트북 `assert` 검증) + 독자 신용평가모형 기준 보류(평가·벤치마크 전용 보존) 4개(`grade`, `sub_grade`, `int_rate`, `installment`). *(행 정제: 비데이터 배너 1건 + 비정책 대출 2,749건 제거, 중복 ID 0건 확인)*
   - **(b) 사후 누수 차단 변수 (23개)**: `last_fico_range_*`, `out_prncp*`, `next_pymnt_d`, `last_credit_pull_d`, `pymnt_plan`, `hardship_*` 15개, `debt_settlement_flag` → 1차 정제 시 즉시 DROP.
   - **(c) 수익률/국채 비교 평가 전용 변수 (14개)**: `id`, `issue_d`, `loan_status`, `funded_amnt*`, `total_pymnt*`, `total_rec_*`, `recoveries`, `collection_recovery_fee`, `last_pymnt_*` → 모델 입력 절대 금지, 평가 전용 보존.
 - **수치 해상도 축소(`float32`, `Int16`, `int8`) 전면 배제**: 금융 이자율·현금흐름·MIRR·초과수익률 계산 및 모델 학습에서 불필요한 부동소수점 정밀도 손실을 피하기 위해 모든 강제 다운캐스팅 코드를 제거하고 기본 `float64`/`Int64`/`int64`를 유지했다.
-- **대안 메모리 절약 전략**: 원본 CSV 2개 합계 2,026.3 MB이지만, `chunksize=250_000` 스트리밍 로딩 + 성숙 코호트 필터링(약 51.5만 행) + 누수/비예측 컬럼 제거 + 저카디널리티 문자열 `category` 변환 + Parquet 압축만으로도 Fold 1 Train RAM이 `154.6 MB → 136.7 MB` 수준(전체 Plan A 기준 ~400~500 MB)으로 Colab 12GB RAM 대비 충분히 여유롭다.
+- **대안 메모리 절약 전략**: 원본 CSV 2개 합계 2,026.3 MB이지만, `chunksize=250_000` 스트리밍 로딩 + 성숙 코호트 필터링(약 51.5만 행) + 누수/전단계 제거·미도입 컬럼 제거(총 62개 원본 컬럼 제거 및 4→3 통합으로 정제 82열) + 저카디널리티 문자열 `category` 변환 + Parquet 압축만으로도 Fold 1 Train RAM이 `154.6 MB → 95.5 MB`(**38.2% 절감**, 개발 구간 전체 `243.40 MB`)로 Colab 12GB RAM 대비 충분히 여유롭다.
 
 ### 3. 얻는 것과 한계
 - **얻는 것**: 사후 누수 변수가 모델 입력으로 혼입될 가능성을 스키마 수준에서 차단하고, 수치 정밀도 손실 없이도 Colab 무료 런타임에서 쾌적하게 실행할 수 있다.

@@ -63,23 +63,59 @@ ORIGINATION_ALSO_USED_IN_EVAL: set[str] = {
     "installment",
 }
 
-# Origination-time variables dropped before modeling (Stage-1/2 Parquet generation) by
-# domain, governance, temporal-proxy, or Data-Dictionary definitional equivalence rules.
+# (1) Origination-time variables dropped before modeling by domain, governance,
+# temporal-proxy, or Data-Dictionary definitional equivalence rules (9 columns).
 ORIGINATION_STAGE1_DROP_CANDIDATES: dict[str, str] = {
     "url": "LendingClub 내부 URL (id 포함 단순 링크, 예측력 없음)",
-    "policy_code": "단일 상수(1.0) 여부 확인 후 분산 0이면 제거",
-    "emp_title": "초고카디널리티 자유 텍스트 (Stage-1 경량화 시 제거)",
-    "title": "고카디널리티 자유 텍스트 (purpose와 중복, Stage-1 경량화 시 제거)",
+    "policy_code": "단일 상수(1.0) 분산 0으로 제거",
+    "emp_title": "초고카디널리티 자유 텍스트 제거",
+    "title": "고카디널리티 자유 텍스트 (purpose와 중복) 제거",
     "zip_code": "고카디널리티 우편번호 (예측력 미약 및 지역 차별 규제 이슈로 제거)",
     "addr_state": "주(State) 지역 변수 (예측력 미약 및 공정대출 지역 차별 이슈로 제거)",
     "initial_list_status": "기관 통매각(w) 채널 배정 변수 (연도별 비중 급변 시간 추세 대리변수로 제거)",
-    "sec_app_earliest_cr_line": "공동신청자 신용개설일 문자열 (주 실험 구간 전량 결측으로 제거)",
     "num_sats": "정상 계좌 수 (신규 심사 시점 정의상 open_acc와 동일 의미 중복으로 제거)",
     "num_rev_tl_bal_gt_0": "잔액>0 리볼빙 계좌 수 (정의상 num_actv_rev_tl과 동일 의미 중복으로 제거)",
 }
 
-# Origination-time variables merged into lossless derived columns during Stage-2 Parquet creation.
+# (2) Origination-time variables structurally unintroduced (>95% missing) or constant (nunique<=1)
+# across the Plan A Train period (verified with assert in 01 notebook; 30 columns: 14 post-2015-12
+# bureau fields + 16 post-2015-10 joint/co-applicant fields). Dropped in Stage-2 Parquet creation.
+ORIGINATION_UNINTRODUCED_COLS: dict[str, str] = {
+    "open_acc_6m": "2015-12 도입 신용국 변수 (Plan A 학습 구간 100% 결측으로 제거)",
+    "open_act_il": "2015-12 도입 신용국 변수 (Plan A 학습 구간 100% 결측으로 제거)",
+    "open_il_12m": "2015-12 도입 신용국 변수 (Plan A 학습 구간 100% 결측으로 제거)",
+    "open_il_24m": "2015-12 도입 신용국 변수 (Plan A 학습 구간 100% 결측으로 제거)",
+    "mths_since_rcnt_il": "2015-12 도입 신용국 변수 (Plan A 학습 구간 100% 결측으로 제거)",
+    "total_bal_il": "2015-12 도입 신용국 변수 (Plan A 학습 구간 100% 결측으로 제거)",
+    "il_util": "2015-12 도입 신용국 변수 (Plan A 학습 구간 100% 결측으로 제거)",
+    "open_rv_12m": "2015-12 도입 신용국 변수 (Plan A 학습 구간 100% 결측으로 제거)",
+    "open_rv_24m": "2015-12 도입 신용국 변수 (Plan A 학습 구간 100% 결측으로 제거)",
+    "max_bal_bc": "2015-12 도입 신용국 변수 (Plan A 학습 구간 100% 결측으로 제거)",
+    "all_util": "2015-12 도입 신용국 변수 (Plan A 학습 구간 100% 결측으로 제거)",
+    "inq_fi": "2015-12 도입 신용국 변수 (Plan A 학습 구간 100% 결측으로 제거)",
+    "total_cu_tl": "2015-12 도입 신용국 변수 (Plan A 학습 구간 100% 결측으로 제거)",
+    "inq_last_12m": "2015-12 도입 신용국 변수 (Plan A 학습 구간 100% 결측으로 제거)",
+    "application_type": "2015-10 공동신청 도입 전 단일 상수('Individual', 분산 0)로 제거",
+    "annual_inc_joint": "2015-10 공동신청 도입 변수 (Plan A 학습 구간 100% 결측으로 제거)",
+    "dti_joint": "2015-10 공동신청 도입 변수 (Plan A 학습 구간 100% 결측으로 제거)",
+    "verification_status_joint": "2015-10 공동신청 도입 변수 (Plan A 학습 구간 100% 결측으로 제거)",
+    "revol_bal_joint": "2015-10 공동신청 도입 변수 (Plan A 학습 구간 100% 결측으로 제거)",
+    "sec_app_fico_range_low": "공동신청자 신용국 변수 (Plan A 학습 구간 100% 결측으로 제거)",
+    "sec_app_fico_range_high": "공동신청자 신용국 변수 (Plan A 학습 구간 100% 결측으로 제거)",
+    "sec_app_earliest_cr_line": "공동신청자 신용개설일 문자열 (Plan A 학습 구간 100% 결측으로 제거)",
+    "sec_app_inq_last_6mths": "공동신청자 신용국 변수 (Plan A 학습 구간 100% 결측으로 제거)",
+    "sec_app_mort_acc": "공동신청자 신용국 변수 (Plan A 학습 구간 100% 결측으로 제거)",
+    "sec_app_open_acc": "공동신청자 신용국 변수 (Plan A 학습 구간 100% 결측으로 제거)",
+    "sec_app_revol_util": "공동신청자 신용국 변수 (Plan A 학습 구간 100% 결측으로 제거)",
+    "sec_app_open_act_il": "공동신청자 신용국 변수 (Plan A 학습 구간 100% 결측으로 제거)",
+    "sec_app_num_rev_accts": "공동신청자 신용국 변수 (Plan A 학습 구간 100% 결측으로 제거)",
+    "sec_app_chargeoff_within_12_mths": "공동신청자 신용국 변수 (Plan A 학습 구간 100% 결측으로 제거)",
+    "sec_app_collections_12_mths_ex_med": "공동신청자 신용국 변수 (Plan A 학습 구간 100% 결측으로 제거)",
+}
+
+# (3) Origination-time variables parsed/merged into lossless derived columns in Stage-2 Parquet (4 -> 3).
 ORIGINATION_STATELESS_MERGE_COLS: dict[str, str] = {
+    "term": "무상태 정수 파싱 term_m (36 / 60, Int64) 변환 후 문자열 원본 제거",
     "fico_range_low": "무상태 평균 fico_avg = (fico_range_low + fico_range_high) / 2 파생 후 원본 제거",
     "fico_range_high": "무상태 평균 fico_avg = (fico_range_low + fico_range_high) / 2 파생 후 원본 제거",
     "earliest_cr_line": "발행월 대비 신용이력 개월 수 credit_history_months 파생 후 원본 제거",
@@ -164,6 +200,9 @@ def classify_all_columns(columns: Iterable[str]) -> pd.DataFrame:
             if col in ORIGINATION_STAGE1_DROP_CANDIDATES:
                 stage1_action = "DROP_CANDIDATE (비예측/고카디널리티/시간대리/정의중복)"
                 rationale = ORIGINATION_STAGE1_DROP_CANDIDATES[col]
+            elif col in ORIGINATION_UNINTRODUCED_COLS:
+                stage1_action = "DROP_UNINTRODUCED (학습구간 미도입·단일상수)"
+                rationale = ORIGINATION_UNINTRODUCED_COLS[col]
             elif col in ORIGINATION_STATELESS_MERGE_COLS:
                 stage1_action = "MERGE_AND_DROP (파생 통합 후 원본 제거)"
                 rationale = ORIGINATION_STATELESS_MERGE_COLS[col]
