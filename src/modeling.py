@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import itertools
 import json
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
 import joblib
+
 import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin, clone
@@ -108,7 +110,8 @@ class ClipLogTransform(BaseEstimator, TransformerMixin):
         Xc = np.clip(X, self.lo_, self.hi_)
         binary = np.array([np.unique(col[~np.isnan(col)]).size <= 2 for col in Xc.T])
         mean, std = np.nanmean(Xc, axis=0), np.nanstd(Xc, axis=0)
-        with np.errstate(divide="ignore", invalid="ignore"):
+        with np.errstate(divide="ignore", invalid="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)  # constant columns (std 0) give all-NaN skew -> not logged
             skew = np.nanmean(((Xc - mean) / std) ** 3, axis=0)
         self.log_mask_ = (~binary) & (np.nanmin(Xc, axis=0) >= 0) & (np.nan_to_num(skew) > self.skew_threshold)
         return self
