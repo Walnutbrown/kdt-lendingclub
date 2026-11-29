@@ -2,3 +2,5 @@ pandas>=2.0
 numpy>=1.24
 pyarrow>=14.0
 gdown>=5.0
+scikit-learn>=1.8
+xgboost>=2.0

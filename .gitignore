@@ -77,3 +77,6 @@ docs/*report*.html
 *report_draft*.html
 report*.md
 report*.html
+
+# Local-only docs (decision logs, prompts, reviews)
+docs/
