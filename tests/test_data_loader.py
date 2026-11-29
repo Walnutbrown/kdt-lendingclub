@@ -179,6 +179,55 @@ def test_ensure_shared_datasets_downloads_and_caches_registry(
         get_shared_dataset_config("unknown_file.csv")
 
 
+def test_ensure_shared_datasets_refreshes_same_file_id_when_expected_version_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("LENDINGCLUB_DATA_PATH", raising=False)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "requirements.txt").write_text("pandas\n")
+
+    target = "us_treasury_3y_5y_monthly.csv"
+    expected_fid = SHARED_DATASET_FILES[target]
+    payload_version = {"v": 1}
+    download_calls: list[str] = []
+
+    def fake_download(fid: str, dest: Path) -> Path:
+        download_calls.append(fid)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame({"id": [f"ver-{payload_version['v']}"]}).to_csv(dest, index=False)
+        return dest
+
+    v1_res = ensure_shared_datasets(
+        [target],
+        project_root=tmp_path,
+        downloader=fake_download,
+        expected_versions={target: f"{expected_fid}@v1"},
+    )
+    assert v1_res[target][1] == "gdrive_public_gdown"
+    assert download_calls == [expected_fid]
+
+    v1_cached = ensure_shared_datasets(
+        [target],
+        project_root=tmp_path,
+        downloader=fake_download,
+        expected_versions={target: f"{expected_fid}@v1"},
+    )
+    assert v1_cached[target][1] == "local_cache_verified"
+    assert download_calls == [expected_fid]
+
+    payload_version["v"] = 2
+    v2_res = ensure_shared_datasets(
+        [target],
+        project_root=tmp_path,
+        downloader=fake_download,
+        expected_versions={target: f"{expected_fid}@v2"},
+    )
+    assert v2_res[target][1] == "gdrive_public_gdown"
+    assert "stale/unverified" in v2_res[target][2].lower()
+    assert download_calls == [expected_fid, expected_fid]
+    assert pd.read_csv(v2_res[target][0])["id"].tolist() == ["ver-2"]
+
+
 def test_sample_fallback_requires_explicit_opt_in(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

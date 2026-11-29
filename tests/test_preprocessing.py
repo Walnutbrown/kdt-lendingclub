@@ -19,6 +19,7 @@ from src.data_audit import (
 )
 from src.preprocessing import (
     ALL_EVAL_ONLY_COLS,
+    BUILD_META_SUFFIX,
     assert_no_downcast_numeric_dtypes,
     assert_no_leakage_columns,
     build_stage1_parquets,
@@ -30,8 +31,14 @@ from src.preprocessing import (
     load_plan_a_test,
     load_treasury_rates,
     LABEL_RULE_VERSION,
+    _write_parquet_meta,
 )
-from src.data_loader import get_cache_meta_path
+from src.data_loader import (
+    SHARED_DATASET_FILES,
+    SHARED_PROCESSED_FILES,
+    get_cache_meta_path,
+    write_cache_meta,
+)
 
 
 def _make_raw_row(
@@ -389,3 +396,174 @@ def test_sealed_loaders_return_only_their_period(tmp_path: Path) -> None:
     assert (test["split_plan_a"] == "Test").all()
     oot = load_oot_36m(summary.oot_36m_path)
     assert len(oot) == summary.oot_36m_rows
+
+
+def test_write_parquet_meta_writes_identical_source_and_build_meta(tmp_path: Path) -> None:
+    pq_path = tmp_path / "sample.parquet"
+    pd.DataFrame({"id": ["A-1"], "target_default": [0]}).to_parquet(pq_path, index=False)
+    expected_meta: dict[str, object] = {
+        "raw_sources": {"a.csv": "id1"},
+        "plan_a_split_bounds": [["Train", "2012-09", "2013-12"]],
+        "oot_36m_bounds": ["2015-05", "2017-03"],
+        "label_rule_version": LABEL_RULE_VERSION,
+    }
+
+    _write_parquet_meta(pq_path, expected_meta)
+
+    source_meta_path = get_cache_meta_path(pq_path)
+    build_meta_path = pq_path.with_name(f"{pq_path.name}{BUILD_META_SUFFIX}")
+    assert source_meta_path.is_file()
+    assert build_meta_path.is_file()
+    assert source_meta_path.read_text(encoding="utf-8") == build_meta_path.read_text(encoding="utf-8")
+    parsed = json.loads(build_meta_path.read_text(encoding="utf-8"))
+    assert parsed["size_bytes"] == pq_path.stat().st_size
+    assert parsed["label_rule_version"] == LABEL_RULE_VERSION
+
+
+def test_shared_parquet_inplace_drive_overwrite_refreshes_same_file_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    import src.data_loader as dl
+    import src.preprocessing as prep
+
+    monkeypatch.delenv("LENDINGCLUB_DATA_PATH", raising=False)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "requirements.txt").write_text("pandas\n")
+
+    loan_paths, treasury_path = _write_synthetic_inputs(tmp_path)
+    built_v4 = build_stage1_parquets(
+        raw_loan_paths=loan_paths,
+        treasury_path=treasury_path,
+        output_dir=tmp_path / "v4_built",
+        chunksize=3,
+        force_rebuild=True,
+    )
+
+    raw_names = [*prep.RAW_LOAN_FILENAMES, prep.TREASURY_FILENAME]
+    remote_by_id: dict[str, Path] = {}
+    v4_staging = tmp_path / "drive_v4"
+    v4_staging.mkdir()
+
+    raw_dir = tmp_path / "data" / "raw"
+    raw_dir.mkdir(parents=True)
+
+    for pq_src in (built_v4.plan_a_path, built_v4.oot_36m_path):
+        pq_name = pq_src.name
+        meta_name = f"{pq_name}{BUILD_META_SUFFIX}"
+        pq_fid = SHARED_PROCESSED_FILES[pq_name]
+        meta_fid = SHARED_PROCESSED_FILES[meta_name]
+
+        # Prepare valid v4 artifacts served by the exact same Drive file IDs
+        v4_meta = json.loads(get_cache_meta_path(pq_src).read_text(encoding="utf-8"))
+        v4_meta["raw_sources"] = {n: SHARED_DATASET_FILES[n] for n in raw_names}
+        v4_meta_path = v4_staging / meta_name
+        v4_meta_path.write_text(json.dumps(v4_meta, indent=2) + "\n", encoding="utf-8")
+        remote_by_id[pq_fid] = pq_src
+        remote_by_id[meta_fid] = v4_meta_path
+
+        # Pre-populate data/raw/ with stale v3 Parquet + build_meta under the exact same file IDs
+        stale_pq = raw_dir / pq_name
+        pd.DataFrame({"id": ["STALE-V3"], "target_default": [0]}).to_parquet(stale_pq, index=False)
+        write_cache_meta(stale_pq, gdrive_file_id=pq_fid, source_version=pq_fid)
+
+        stale_meta = raw_dir / meta_name
+        stale_meta.write_text(
+            json.dumps({**v4_meta, "label_rule_version": "v3", "size_bytes": stale_pq.stat().st_size}),
+            encoding="utf-8",
+        )
+        write_cache_meta(stale_meta, gdrive_file_id=meta_fid, source_version=meta_fid)
+
+    downloaded_fids: list[str] = []
+
+    def fake_gdown(fid: str, dest: Path) -> Path:
+        downloaded_fids.append(fid)
+        if fid not in remote_by_id:
+            raise AssertionError(f"Unexpected download request for file id {fid!r} ({dest})")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(remote_by_id[fid], dest)
+        return dest
+
+    monkeypatch.setattr(dl, "_default_gdown_downloader", fake_gdown)
+
+    out_dir = tmp_path / "out"
+    summary = build_stage1_parquets(output_dir=out_dir, project_root=tmp_path)
+
+    assert summary.raw_rows_read == 0
+    assert set(downloaded_fids) == set(SHARED_PROCESSED_FILES.values())
+    assert len(downloaded_fids) == 4
+
+    for pq_name, built_src in (
+        ("lendingclub_plan_a.parquet", built_v4.plan_a_path),
+        ("lendingclub_oot_36m.parquet", built_v4.oot_36m_path),
+    ):
+        out_pq = out_dir / pq_name
+        pd.testing.assert_frame_equal(pd.read_parquet(out_pq), pd.read_parquet(built_src))
+        out_source_meta = get_cache_meta_path(out_pq)
+        out_build_meta = out_pq.with_name(f"{pq_name}{BUILD_META_SUFFIX}")
+        assert out_source_meta.is_file()
+        assert out_build_meta.is_file()
+        assert out_source_meta.read_text(encoding="utf-8") == out_build_meta.read_text(encoding="utf-8")
+        assert json.loads(out_build_meta.read_text(encoding="utf-8"))["label_rule_version"] == LABEL_RULE_VERSION
+        assert (raw_dir / pq_name).stat().st_size == built_src.stat().st_size
+
+
+def test_shared_parquet_stale_build_meta_skips_parquet_download_and_purges_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    import src.data_loader as dl
+    import src.preprocessing as prep
+
+    monkeypatch.delenv("LENDINGCLUB_DATA_PATH", raising=False)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "requirements.txt").write_text("pandas\n")
+
+    loan_paths, treasury_path = _write_synthetic_inputs(tmp_path)
+    raw_names = [*prep.RAW_LOAN_FILENAMES, prep.TREASURY_FILENAME]
+    raw_sources_by_id = {
+        SHARED_DATASET_FILES[prep.RAW_LOAN_FILENAMES[0]]: loan_paths[0],
+        SHARED_DATASET_FILES[prep.RAW_LOAN_FILENAMES[1]]: loan_paths[1],
+        SHARED_DATASET_FILES[prep.TREASURY_FILENAME]: treasury_path,
+    }
+
+    stale_meta_file = tmp_path / "stale_plan_a.build_meta.json"
+    stale_meta_file.write_text(
+        json.dumps(
+            {
+                **prep._expected_parquet_meta({n: SHARED_DATASET_FILES[n] for n in raw_names}),
+                "label_rule_version": "v1",
+                "size_bytes": 12345,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    downloaded_fids: list[str] = []
+    parquet_fids = {
+        SHARED_PROCESSED_FILES["lendingclub_plan_a.parquet"],
+        SHARED_PROCESSED_FILES["lendingclub_oot_36m.parquet"],
+    }
+
+    def fake_gdown(fid: str, dest: Path) -> Path:
+        downloaded_fids.append(fid)
+        assert fid not in parquet_fids, f"Large .parquet {fid} must not be downloaded when build_meta is stale"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if fid == SHARED_PROCESSED_FILES["lendingclub_plan_a.parquet.build_meta.json"]:
+            shutil.copyfile(stale_meta_file, dest)
+            return dest
+        if fid in raw_sources_by_id:
+            shutil.copyfile(raw_sources_by_id[fid], dest)
+            return dest
+        raise AssertionError(f"Unexpected download request for file id {fid!r}")
+
+    monkeypatch.setattr(dl, "_default_gdown_downloader", fake_gdown)
+
+    summary = build_stage1_parquets(output_dir=tmp_path / "out", project_root=tmp_path, chunksize=3)
+
+    assert summary.raw_rows_read > 0
+    assert downloaded_fids[0] == SHARED_PROCESSED_FILES["lendingclub_plan_a.parquet.build_meta.json"]
+    assert set(downloaded_fids).isdisjoint(parquet_fids)
+    raw_meta = tmp_path / "data" / "raw" / "lendingclub_plan_a.parquet.build_meta.json"
+    assert not raw_meta.exists()
+    assert not get_cache_meta_path(raw_meta).exists()

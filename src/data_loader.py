@@ -72,6 +72,7 @@ def get_shared_dataset_config(
     *,
     local_raw_dir: Path | None = None,
     env_var: str = "LENDINGCLUB_DATA_PATH",
+    expected_source_version: str | None = None,
 ) -> DataSourceConfig:
     """Return a strict DataSourceConfig for one of the official shared Drive datasets."""
     shared = {**SHARED_DATASET_FILES, **SHARED_PROCESSED_FILES}
@@ -83,6 +84,7 @@ def get_shared_dataset_config(
     return DataSourceConfig(
         filename=filename,
         gdrive_file_id_or_url=shared[filename],
+        expected_source_version=expected_source_version,
         env_var=env_var,
         local_raw_dir=local_raw_dir,
         allow_sample_fallback=False,
@@ -282,12 +284,20 @@ def ensure_shared_datasets(
     project_root: Path | None = None,
     local_raw_dir: Path | None = None,
     downloader: DownloaderFn | None = None,
+    expected_versions: dict[str, str] | None = None,
 ) -> dict[str, tuple[Path, str, str]]:
     """Ensure official shared Drive datasets exist locally with verified file IDs."""
     targets = list(filenames) if filenames is not None else list(SHARED_DATASET_FILES.keys())
     resolved: dict[str, tuple[Path, str, str]] = {}
     for name in targets:
-        cfg = get_shared_dataset_config(name, local_raw_dir=local_raw_dir)
+        expected_version = (
+            expected_versions[name] if expected_versions and name in expected_versions else None
+        )
+        cfg = get_shared_dataset_config(
+            name,
+            local_raw_dir=local_raw_dir,
+            expected_source_version=expected_version,
+        )
         resolved[name] = resolve_data_path(
             config=cfg,
             project_root=project_root,

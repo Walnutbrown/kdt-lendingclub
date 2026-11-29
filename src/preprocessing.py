@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 from dataclasses import dataclass
@@ -28,7 +29,13 @@ from src.data_audit import (
     parse_percent_col,
     parse_term_months,
 )
-from src.data_loader import SHARED_DATASET_FILES, ensure_shared_datasets, get_cache_meta_path, read_cache_meta
+from src.data_loader import (
+    SHARED_DATASET_FILES,
+    SHARED_PROCESSED_FILES,
+    ensure_shared_datasets,
+    get_cache_meta_path,
+    read_cache_meta,
+)
 
 RAW_LOAN_FILENAMES: tuple[str, str] = (
     "lending_club_2020_train.csv",
@@ -386,9 +393,21 @@ def _expected_parquet_meta(raw_sources: dict[str, str | None]) -> dict[str, obje
     }
 
 
+BUILD_META_SUFFIX = ".build_meta.json"
+
+
+def _meta_fingerprint(expected_meta: dict[str, object]) -> str:
+    payload = json.dumps(expected_meta, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:12]
+
+
 def _write_parquet_meta(parquet_path: Path, expected_meta: dict[str, object]) -> None:
     meta = {**expected_meta, "size_bytes": parquet_path.stat().st_size}
-    get_cache_meta_path(parquet_path).write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    payload = json.dumps(meta, indent=2) + "\n"
+    get_cache_meta_path(parquet_path).write_text(payload, encoding="utf-8")
+    parquet_path.with_name(f"{parquet_path.name}{BUILD_META_SUFFIX}").write_text(
+        payload, encoding="utf-8"
+    )
 
 
 def _parquet_cache_valid(parquet_path: Path, expected_meta: dict[str, object]) -> bool:
@@ -401,23 +420,57 @@ def _parquet_cache_valid(parquet_path: Path, expected_meta: dict[str, object]) -
     return all(meta.get(k) == v for k, v in expected_meta.items())
 
 
-BUILD_META_SUFFIX = ".build_meta.json"
+def _purge_raw_cache(path: Path, root: Path) -> None:
+    """Remove a cached raw-dir file and its sidecar without touching fixtures outside data/raw/."""
+    if path.resolve().parent == (root / "data" / "raw").resolve():
+        path.unlink(missing_ok=True)
+        get_cache_meta_path(path).unlink(missing_ok=True)
 
 
 def _fetch_shared_parquets(
     parquet_paths: Sequence[Path], expected_meta: dict[str, object], root: Path
 ) -> bool:
     """Download shared Stage-1 Parquets and use them only if their build provenance matches; else False."""
+    fingerprint = _meta_fingerprint(expected_meta)
     try:
         for path in parquet_paths:
-            resolved = ensure_shared_datasets([path.name, path.name + BUILD_META_SUFFIX], project_root=root)
-            src_path = resolved[path.name][0]
-            meta = json.loads(resolved[path.name + BUILD_META_SUFFIX][0].read_text(encoding="utf-8"))
-            if meta.get("size_bytes") != src_path.stat().st_size or any(
-                meta.get(k) != v for k, v in expected_meta.items()
+            meta_name = path.name + BUILD_META_SUFFIX
+            _purge_raw_cache(root / "data" / "raw" / meta_name, root)
+            meta_versions = (
+                {meta_name: f"{SHARED_PROCESSED_FILES[meta_name]}@{fingerprint}"}
+                if meta_name in SHARED_PROCESSED_FILES
+                else None
+            )
+            meta_resolved = ensure_shared_datasets(
+                [meta_name], project_root=root, expected_versions=meta_versions
+            )
+            meta_path = meta_resolved[meta_name][0]
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if (
+                not all(meta.get(k) == v for k, v in expected_meta.items())
+                or not isinstance(meta.get("size_bytes"), int)
+                or isinstance(meta.get("size_bytes"), bool)
+                or meta["size_bytes"] <= 0
             ):
+                _purge_raw_cache(meta_path, root)
                 print(f"[stage1] Shared {path.name} provenance does not match current code; rebuilding from raw CSV.")
                 return False
+
+            pq_versions = (
+                {path.name: f"{SHARED_PROCESSED_FILES[path.name]}@{fingerprint}:{meta['size_bytes']}"}
+                if path.name in SHARED_PROCESSED_FILES
+                else None
+            )
+            pq_resolved = ensure_shared_datasets(
+                [path.name], project_root=root, expected_versions=pq_versions
+            )
+            src_path = pq_resolved[path.name][0]
+            if meta.get("size_bytes") != src_path.stat().st_size:
+                _purge_raw_cache(src_path, root)
+                _purge_raw_cache(meta_path, root)
+                print(f"[stage1] Shared {path.name} size does not match build_meta; rebuilding from raw CSV.")
+                return False
+
             shutil.copyfile(src_path, path)
             _write_parquet_meta(path, expected_meta)
     except Exception as exc:  # shortcut: any download failure falls back to the verified raw-CSV rebuild
