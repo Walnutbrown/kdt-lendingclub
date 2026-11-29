@@ -546,6 +546,23 @@ def load_plan_a_development(plan_a_path: Path) -> pd.DataFrame:
     return dev.reset_index(drop=True)
 
 
+def load_plan_a_test(plan_a_path: Path) -> pd.DataFrame:
+    """Load ONLY the sealed Plan A Test rows. Call once, after the final policy is frozen."""
+    test = pd.read_parquet(plan_a_path, filters=[("split_plan_a", "in", ["Test"])])
+    if not (test["issue_ym"] > PLAN_A_DEV_END_YM).all():
+        raise AssertionError("Development-period rows found in the Test slice.")
+    return test.reset_index(drop=True)
+
+
+def load_oot_36m(oot_36m_path: Path) -> pd.DataFrame:
+    """Load the OOT-36m period (36-month loans only). Call once, after the final policy is frozen."""
+    oot = pd.read_parquet(oot_36m_path)
+    in_range = oot["issue_ym"].between(OOT_36M_START_YM, OOT_36M_END_YM)
+    if not in_range.all() or not (oot["term_m"] == 36).all():
+        raise AssertionError("OOT-36m slice has rows outside 2015-05 ~ 2017-03 or non-36m terms.")
+    return oot.reset_index(drop=True)
+
+
 def count_excluded_unresolved_by_split(
     raw_loan_paths: Sequence[Path] | None = None,
     *,

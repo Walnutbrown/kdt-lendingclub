@@ -22,7 +22,9 @@ from src.preprocessing import (
     count_excluded_unresolved_by_split,
     get_eval_columns,
     get_feature_columns,
+    load_oot_36m,
     load_plan_a_development,
+    load_plan_a_test,
     load_treasury_rates,
     LABEL_RULE_VERSION,
 )
@@ -353,3 +355,15 @@ def test_shared_parquets_used_only_when_build_provenance_matches(tmp_path: Path,
     stale.write_text(json.dumps({**json.loads(stale.read_text()), "label_rule_version": "v1"}))
     with pytest.raises(RuntimeError, match="raw CSV requested"):
         build_stage1_parquets(output_dir=tmp_path / "colab2", project_root=tmp_path)
+
+
+def test_sealed_loaders_return_only_their_period(tmp_path: Path) -> None:
+    loan_paths, treasury_path = _write_synthetic_inputs(tmp_path)
+    summary = build_stage1_parquets(raw_loan_paths=loan_paths, treasury_path=treasury_path,
+                                    output_dir=tmp_path / "processed", chunksize=3, force_rebuild=True)
+    df_a = pd.read_parquet(summary.plan_a_path)
+    test = load_plan_a_test(summary.plan_a_path)
+    assert len(test) == int((df_a["split_plan_a"] == "Test").sum())
+    assert (test["split_plan_a"] == "Test").all()
+    oot = load_oot_36m(summary.oot_36m_path)
+    assert len(oot) == summary.oot_36m_rows

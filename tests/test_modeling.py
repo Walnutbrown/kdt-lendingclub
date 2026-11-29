@@ -15,6 +15,7 @@ from src.modeling import (
     evaluate_frozen_policy,
     fit_final_policy,
     fold_masks,
+    grid_edge_params,
     holdout_fold_check,
     run_cv,
     save_final_policy,
@@ -144,6 +145,8 @@ def test_cutoff_is_q_quantile_of_development_pd(tmp_path) -> None:
     frozen = evaluate_frozen_policy(policy.pipeline, policy.pd_cutoff, _synthetic_dev(seed=1), n_bootstrap=20)
     assert 0.0 < frozen.metrics.approval_rate < 1.0
     assert frozen.block_ci.n_clusters == 10
+    assert frozen.loans["approved"].mean() == pytest.approx(frozen.metrics.approval_rate)
+    assert (frozen.loans["approved"] == (frozen.loans["pd"] <= policy.pd_cutoff)).all()
 
 
 def test_subgrade_benchmark_uses_train_rates_and_unseen_fallback() -> None:
@@ -175,3 +178,11 @@ def test_clip_log_transform_uses_fit_data_only() -> None:
     assert out[1, 0] == pytest.approx(np.log1p(np.quantile(skewed, 0.01)))
     assert out[0, 1] == pytest.approx(np.quantile(symmetric, 0.99))
     assert out[:, 2].tolist() == [1.0, 0.0]
+
+
+def test_grid_edge_params_flags_boundary_values() -> None:
+    grid = [{"a": a, "b": b, "fixed": 1} for a in [1, 2, 3] for b in [None, 8, 16]]
+    assert grid_edge_params("x", {"a": 2, "b": 16, "fixed": 1}, grid) == []
+    assert grid_edge_params("x", {"a": 3, "b": 16, "fixed": 1}, grid) == ["a"]
+    assert grid_edge_params("x", {"a": 1, "b": None, "fixed": 1}, grid) == ["a", "b"]  # None = largest
+    assert grid_edge_params("x", {"a": 2, "b": 8, "fixed": 1}, grid) == ["b"]
