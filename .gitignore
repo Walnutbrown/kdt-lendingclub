@@ -69,3 +69,11 @@ mlruns/
 wandb/
 logs/
 *.log
+
+# Local report drafts (keep off git)
+docs/*report*.md
+docs/*report*.html
+*report_draft*.md
+*report_draft*.html
+report*.md
+report*.html
