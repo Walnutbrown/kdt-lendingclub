@@ -22,6 +22,13 @@ SHARED_DATASET_FILES: dict[str, str] = {
     "lending_club_2020_test.csv": "1CGTnUEXVjE2O510XQeIccONkcRVQaLsI",
     "us_treasury_3y_5y_monthly.csv": "19BwGVDSGkIwFbP3IbsKQpgIJhivRHNGe",
 }
+# Stage-1 Parquet outputs and their build provenance, shared so Colab can skip the raw CSV rebuild.
+SHARED_PROCESSED_FILES: dict[str, str] = {
+    "lendingclub_plan_a.parquet": "1x9VQLSIRge9DkTjm3NOdCxLjwk2fwqUl",
+    "lendingclub_oot_36m.parquet": "1D-A-ix0-MDT8qCLgcUhRCyPk7NcZVJLJ",
+    "lendingclub_plan_a.parquet.build_meta.json": "1DZm8CLfT7hoxgePdg-QbFmDV79tHYJRx",
+    "lendingclub_oot_36m.parquet.build_meta.json": "1VQQvds2VpvQB-EAhwFHayuDU4qahhqu7",
+}
 
 _PLACEHOLDER_VALUES = {
     "",
@@ -67,14 +74,15 @@ def get_shared_dataset_config(
     env_var: str = "LENDINGCLUB_DATA_PATH",
 ) -> DataSourceConfig:
     """Return a strict DataSourceConfig for one of the official shared Drive datasets."""
-    if filename not in SHARED_DATASET_FILES:
-        supported = ", ".join(sorted(SHARED_DATASET_FILES))
+    shared = {**SHARED_DATASET_FILES, **SHARED_PROCESSED_FILES}
+    if filename not in shared:
+        supported = ", ".join(sorted(shared))
         raise KeyError(
             f"Unknown shared dataset {filename!r}. Supported files: {supported}"
         )
     return DataSourceConfig(
         filename=filename,
-        gdrive_file_id_or_url=SHARED_DATASET_FILES[filename],
+        gdrive_file_id_or_url=shared[filename],
         env_var=env_var,
         local_raw_dir=local_raw_dir,
         allow_sample_fallback=False,

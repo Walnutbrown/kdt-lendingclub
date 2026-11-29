@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
@@ -24,7 +25,7 @@ from src.data_audit import (
     parse_percent_col,
     parse_term_months,
 )
-from src.data_loader import ensure_shared_datasets, get_cache_meta_path, read_cache_meta
+from src.data_loader import SHARED_DATASET_FILES, ensure_shared_datasets, get_cache_meta_path, read_cache_meta
 
 RAW_LOAN_FILENAMES: tuple[str, str] = (
     "lending_club_2020_train.csv",
@@ -326,12 +327,10 @@ def _finalize_cohort_dataframe(parts: list[pd.DataFrame]) -> tuple[pd.DataFrame,
     return df, duplicates_dropped
 
 
-def _expected_parquet_meta(source_paths: Sequence[Path]) -> dict[str, object]:
+def _expected_parquet_meta(raw_sources: dict[str, str | None]) -> dict[str, object]:
     """Provenance a cached Parquet must match: raw source IDs, split bounds, and label rule version."""
     return {
-        "raw_sources": {
-            p.name: (read_cache_meta(p) or {}).get("source_version") for p in source_paths
-        },
+        "raw_sources": dict(raw_sources),
         "plan_a_split_bounds": [list(b) for b in PLAN_A_SPLIT_BOUNDS],
         "oot_36m_bounds": [OOT_36M_START_YM, OOT_36M_END_YM],
         "label_rule_version": LABEL_RULE_VERSION,
@@ -351,6 +350,31 @@ def _parquet_cache_valid(parquet_path: Path, expected_meta: dict[str, object]) -
     if not meta or meta.get("size_bytes") != parquet_path.stat().st_size:
         return False
     return all(meta.get(k) == v for k, v in expected_meta.items())
+
+
+BUILD_META_SUFFIX = ".build_meta.json"
+
+
+def _fetch_shared_parquets(
+    parquet_paths: Sequence[Path], expected_meta: dict[str, object], root: Path
+) -> bool:
+    """Download shared Stage-1 Parquets and use them only if their build provenance matches; else False."""
+    try:
+        for path in parquet_paths:
+            resolved = ensure_shared_datasets([path.name, path.name + BUILD_META_SUFFIX], project_root=root)
+            src_path = resolved[path.name][0]
+            meta = json.loads(resolved[path.name + BUILD_META_SUFFIX][0].read_text(encoding="utf-8"))
+            if meta.get("size_bytes") != src_path.stat().st_size or any(
+                meta.get(k) != v for k, v in expected_meta.items()
+            ):
+                print(f"[stage1] Shared {path.name} provenance does not match current code; rebuilding from raw CSV.")
+                return False
+            shutil.copyfile(src_path, path)
+            _write_parquet_meta(path, expected_meta)
+    except Exception as exc:  # shortcut: any download failure falls back to the verified raw-CSV rebuild
+        print(f"[stage1] Shared Parquet unavailable ({exc}); rebuilding from raw CSV.")
+        return False
+    return True
 
 
 def build_stage1_parquets(
@@ -373,23 +397,23 @@ def build_stage1_parquets(
     plan_a_path = out_dir / "lendingclub_plan_a.parquet"
     oot_36m_path = out_dir / "lendingclub_oot_36m.parquet"
 
-    if raw_loan_paths is None or treasury_path is None:
-        resolved = ensure_shared_datasets(
-            [*RAW_LOAN_FILENAMES, TREASURY_FILENAME],
-            project_root=root,
-        )
-        loan_paths = [resolved[name][0] for name in RAW_LOAN_FILENAMES]
-        t_path = resolved[TREASURY_FILENAME][0]
+    default_sources = raw_loan_paths is None or treasury_path is None
+    if default_sources:
+        raw_names = [*RAW_LOAN_FILENAMES, TREASURY_FILENAME]
+        expected_meta = _expected_parquet_meta({n: SHARED_DATASET_FILES[n] for n in raw_names})
     else:
         loan_paths = [Path(p) for p in raw_loan_paths]
         t_path = Path(treasury_path)
-
-    expected_meta = _expected_parquet_meta([*loan_paths, t_path])
+        expected_meta = _expected_parquet_meta(
+            {p.name: (read_cache_meta(p) or {}).get("source_version") for p in [*loan_paths, t_path]}
+        )
     cache_ok = (
         not force_rebuild
         and _parquet_cache_valid(plan_a_path, expected_meta)
         and _parquet_cache_valid(oot_36m_path, expected_meta)
     )
+    if not cache_ok and default_sources and not force_rebuild:
+        cache_ok = _fetch_shared_parquets([plan_a_path, oot_36m_path], expected_meta, root)
     if cache_ok:
         df_a = pd.read_parquet(plan_a_path)
         df_oot = pd.read_parquet(oot_36m_path)
@@ -413,6 +437,11 @@ def build_stage1_parquets(
             n_feature_columns=len(get_feature_columns(df_a.columns)),
             n_eval_only_columns=len(get_eval_columns(df_a.columns)),
         )
+
+    if default_sources:
+        resolved = ensure_shared_datasets(raw_names, project_root=root)
+        loan_paths = [resolved[name][0] for name in RAW_LOAN_FILENAMES]
+        t_path = resolved[TREASURY_FILENAME][0]
 
     treasury_long = load_treasury_rates(t_path)
 

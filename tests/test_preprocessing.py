@@ -316,3 +316,40 @@ def test_count_excluded_unresolved_by_split(tmp_path: Path) -> None:
     assert table.loc["Validation", "Late (31-120 days)"] == 1  # 100009 (Oct-2014)
     assert "Default" not in table.columns  # Default is resolved, never excluded
     assert int(table["total_excluded"].sum()) == 2
+
+
+def test_shared_parquets_used_only_when_build_provenance_matches(tmp_path: Path, monkeypatch) -> None:
+    import src.preprocessing as prep
+    from src.data_loader import SHARED_DATASET_FILES
+
+    loan_paths, treasury_path = _write_synthetic_inputs(tmp_path)
+    built = build_stage1_parquets(
+        raw_loan_paths=loan_paths, treasury_path=treasury_path, output_dir=tmp_path / "built", chunksize=3
+    )
+    raw_names = [*prep.RAW_LOAN_FILENAMES, prep.TREASURY_FILENAME]
+    served: dict[str, Path] = {}
+    for path in (built.plan_a_path, built.oot_36m_path):
+        meta = json.loads(get_cache_meta_path(path).read_text())
+        meta["raw_sources"] = {n: SHARED_DATASET_FILES[n] for n in raw_names}
+        meta_file = tmp_path / f"{path.name}.build_meta.json"
+        meta_file.write_text(json.dumps(meta))
+        served[path.name] = path
+        served[meta_file.name] = meta_file
+
+    def fake_ensure(names, project_root=None, **_):
+        if any(n in raw_names for n in names):
+            raise RuntimeError("raw CSV requested")
+        return {n: (served[n], "gdrive_public_gdown", "") for n in names}
+
+    monkeypatch.setattr(prep, "ensure_shared_datasets", fake_ensure)
+
+    # Matching provenance -> shared Parquets reused, raw CSVs never requested
+    summary = build_stage1_parquets(output_dir=tmp_path / "colab", project_root=tmp_path)
+    assert summary.raw_rows_read == 0
+    assert summary.plan_a_rows == built.plan_a_rows
+
+    # Stale label rule in the shared build meta -> falls back to the raw-CSV rebuild
+    stale = served["lendingclub_plan_a.parquet.build_meta.json"]
+    stale.write_text(json.dumps({**json.loads(stale.read_text()), "label_rule_version": "v1"}))
+    with pytest.raises(RuntimeError, match="raw CSV requested"):
+        build_stage1_parquets(output_dir=tmp_path / "colab2", project_root=tmp_path)
