@@ -74,6 +74,46 @@ ORIGINATION_STAGE1_DROP_CANDIDATES: dict[str, str] = {
 MATURE_RESOLVED_STATUSES: set[str] = {"Fully Paid", "Charged Off"}
 NON_POLICY_STATUS_PREFIX = "Does not meet the credit policy."
 
+# Canonical Plan A chronological split (60/20/20-closest monthly boundaries, 36m & 60m both >=98% mature)
+PLAN_A_SPLIT_BOUNDS: list[tuple[str, str, str]] = [
+    ("Train", "2012-08", "2014-08"),
+    ("Validation", "2014-09", "2014-12"),
+    ("Test", "2015-01", "2015-04"),
+]
+
+# 4-Fold Expanding Window Time-Series CV strictly inside Development (2012-08 ~ 2014-12).
+# Fold 4 matches the primary OOT Train/Validation holdout boundary; Test (2015-01 ~ 2015-04) remains locked.
+PLAN_A_EXPANDING_CV_FOLDS: list[dict[str, str]] = [
+    {
+        "fold": "Fold 1",
+        "train_start": "2012-08",
+        "train_end": "2013-11",
+        "val_start": "2013-12",
+        "val_end": "2014-02",
+    },
+    {
+        "fold": "Fold 2",
+        "train_start": "2012-08",
+        "train_end": "2014-02",
+        "val_start": "2014-03",
+        "val_end": "2014-05",
+    },
+    {
+        "fold": "Fold 3",
+        "train_start": "2012-08",
+        "train_end": "2014-05",
+        "val_start": "2014-06",
+        "val_end": "2014-08",
+    },
+    {
+        "fold": "Fold 4 (Primary Holdout)",
+        "train_start": "2012-08",
+        "train_end": "2014-08",
+        "val_start": "2014-09",
+        "val_end": "2014-12",
+    },
+]
+
 
 def classify_all_columns(columns: Iterable[str]) -> pd.DataFrame:
     """Classify every dataset column into (a) origination input, (b) leakage drop, (c) eval-only."""
@@ -117,17 +157,17 @@ def parse_issue_d(series: pd.Series) -> pd.Series:
 
 
 def parse_term_months(series: pd.Series) -> pd.Series:
-    """Parse ' 36 months' / ' 60 months' into nullable Int16 months."""
+    """Parse ' 36 months' / ' 60 months' into nullable Int64 months."""
     extracted = series.astype("string").str.extract(r"(\d+)", expand=False)
-    return pd.to_numeric(extracted, errors="coerce").astype("Int16")
+    return pd.to_numeric(extracted, errors="coerce").astype("Int64")
 
 
 def parse_percent_col(series: pd.Series) -> pd.Series:
-    """Parse percentage strings like '13.56%' into float32."""
+    """Parse percentage strings like '13.56%' into numeric float64."""
     if pd.api.types.is_numeric_dtype(series):
-        return pd.to_numeric(series, errors="coerce").astype("float32")
+        return pd.to_numeric(series, errors="coerce")
     cleaned = series.astype("string").str.strip().str.rstrip("%")
-    return pd.to_numeric(cleaned, errors="coerce").astype("float32")
+    return pd.to_numeric(cleaned, errors="coerce")
 
 
 def identify_banner_rows(df: pd.DataFrame) -> pd.Series:

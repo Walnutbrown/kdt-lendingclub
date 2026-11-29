@@ -6,6 +6,8 @@ import pandas as pd
 
 from src.data_audit import (
     EVALUATION_ONLY_COLS,
+    PLAN_A_EXPANDING_CV_FOLDS,
+    PLAN_A_SPLIT_BOUNDS,
     POST_ORIGINATION_LEAKAGE_DROP_COLS,
     classify_all_columns,
     compute_cohort_maturity,
@@ -82,3 +84,21 @@ def test_parsers_and_cohort_maturity() -> None:
     assert row_36["n_loans"] == 3
     assert abs(row_36["resolved_rate"] - (2 / 3)) < 1e-6
     assert abs(row_36["resolved_default_rate"] - 0.5) < 1e-6
+
+
+def test_plan_a_split_and_expanding_cv_strictly_chronological() -> None:
+    # Split bounds must be strictly non-overlapping and ordered
+    (_, tr_s, tr_e), (_, va_s, va_e), (_, te_s, te_e) = PLAN_A_SPLIT_BOUNDS
+    assert tr_s <= tr_e < va_s <= va_e < te_s <= te_e
+
+    # Expanding CV folds must stay strictly inside Dev (<= va_e) and never touch Test
+    prev_val_end = ""
+    for fold in PLAN_A_EXPANDING_CV_FOLDS:
+        assert fold["train_start"] == tr_s
+        assert fold["train_start"] <= fold["train_end"] < fold["val_start"] <= fold["val_end"]
+        assert fold["val_end"] < te_s
+        if prev_val_end:
+            assert fold["val_start"] > prev_val_end
+        prev_val_end = fold["val_end"]
+    assert PLAN_A_EXPANDING_CV_FOLDS[-1]["train_end"] == tr_e
+    assert PLAN_A_EXPANDING_CV_FOLDS[-1]["val_end"] == va_e
