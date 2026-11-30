@@ -645,9 +645,19 @@ def plot_pd_decile_profile(
         handles.append(cut_line)
         labels.append(f"PD cutoff ({pd_cutoff:.3f})")
 
-    ax.legend(handles, labels, loc="upper left", fontsize=8)
+    ax.legend(
+        handles,
+        labels,
+        loc="lower center",
+        bbox_to_anchor=(0.5, 1.01),
+        ncol=len(handles),
+        frameon=False,
+        fontsize=8.5,
+        columnspacing=1.0,
+        handletextpad=0.4,
+    )
     if title:
-        ax.set_title(title)
+        ax.set_title(title, pad=26)
     return ax
 
 
